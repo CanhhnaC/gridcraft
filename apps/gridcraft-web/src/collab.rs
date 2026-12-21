@@ -14,8 +14,15 @@
 //! | `gridcraft:collab-presence` | | `bytes`, where this person is |
 //! | `gridcraft:collab-peer` | `peer`, `name`, `color`, `bytes` | another person's presence; empty `bytes` clears it |
 //! | `gridcraft:collab-read-only` | `on` | read permission, a schema mismatch or a closed room |
+//! | `gridcraft:collab-media-take` | | `items`, `{sha256, bytes}` for each picture to upload |
+//! | `gridcraft:collab-media-missing` | | `hashes`, the pictures the workbook shows without their bytes |
+//! | `gridcraft:collab-media-put` | `sha256`, `bytes` | a picture's bytes, refused when they don't hash to `sha256` |
+//!
+//! Pictures never travel in the document, only their SHA-256 (the binding's `attachMedia`: the
+//! page uploads and downloads them through the room's media API).
 //!
 //! GridCraft dispatches `gridcraft:collab-local` when `take` would return something,
+//! `gridcraft:collab-media` when there are pictures to upload or to download,
 //! `gridcraft:collab-presence-change` when this person moved, and `gridcraft:collab-stopped`
 //! (`detail.reason`) when the room could not be started or opened, or co-editing stopped (an
 //! update it could not take, or another schema). Seeding, opening and
@@ -43,7 +50,7 @@ const ROOM_TITLE: &str = "Shared workbook";
 
 type Handler = fn(&mut State, &JsValue) -> Result<(), String>;
 
-const REQUESTS: [(&str, Handler); 9] = [
+const REQUESTS: [(&str, Handler); 12] = [
     ("gridcraft:collab-schema", schema),
     ("gridcraft:collab-version", version),
     ("gridcraft:collab-seed", seed),
@@ -53,11 +60,18 @@ const REQUESTS: [(&str, Handler); 9] = [
     ("gridcraft:collab-presence", presence),
     ("gridcraft:collab-peer", peer),
     ("gridcraft:collab-read-only", read_only),
+    ("gridcraft:collab-media-take", media_take),
+    ("gridcraft:collab-media-missing", media_missing),
+    ("gridcraft:collab-media-put", media_put),
 ];
 
 const LOCAL: &str = "gridcraft:collab-local";
 const PRESENCE_CHANGE: &str = "gridcraft:collab-presence-change";
 const STOPPED: &str = "gridcraft:collab-stopped";
+const MEDIA: &str = "gridcraft:collab-media";
+
+/// The largest picture taken from the page, refused before it is copied.
+const MAX_MEDIA_BYTES: usize = 64 << 20;
 
 #[derive(Default)]
 struct State {
@@ -70,6 +84,10 @@ struct State {
     peers: BTreeMap<u64, Peer>,
     told_local: bool,
     told_stopped: bool,
+    /// Pictures' bytes taken from the document's link for the page to upload.
+    uploads: Vec<(String, std::sync::Arc<Vec<u8>>)>,
+    /// The pictures without bytes the page was last told of.
+    missing: Vec<String>,
 }
 
 enum Open {
@@ -167,6 +185,15 @@ impl State {
             self.told_local = true;
             tell.push((LOCAL, JsValue::NULL));
         }
+        if let Some(link) = &self.link {
+            let taken = link.take_media();
+            let missing = link.missing_media();
+            if !taken.is_empty() || (missing != self.missing && !missing.is_empty()) {
+                tell.push((MEDIA, JsValue::NULL));
+            }
+            self.uploads.extend(taken);
+            self.missing = missing;
+        }
         let here = session.collab_presence(doc).map(|p| p.to_bytes()).unwrap_or_default();
         if here != self.presence {
             self.presence = here;
@@ -241,6 +268,32 @@ fn peer(s: &mut State, detail: &JsValue) -> Result<(), String> {
 
 fn read_only(s: &mut State, detail: &JsValue) -> Result<(), String> {
     s.read_only = get(detail, "on").as_bool().ok_or("detail.on is not true or false")?;
+    Ok(())
+}
+
+fn media_take(s: &mut State, detail: &JsValue) -> Result<(), String> {
+    let items = js_sys::Array::new();
+    for (hash, bytes) in std::mem::take(&mut s.uploads) {
+        let item = js_sys::Object::new();
+        put(&item, "sha256", &JsValue::from_str(&hash))?;
+        put(&item, "bytes", &js_sys::Uint8Array::from(bytes.as_slice()))?;
+        items.push(&item);
+    }
+    put(detail, "items", &items)
+}
+
+fn media_missing(s: &mut State, detail: &JsValue) -> Result<(), String> {
+    let hashes: js_sys::Array = s.missing.iter().map(|h| JsValue::from_str(h)).collect();
+    put(detail, "hashes", &hashes)
+}
+
+fn media_put(s: &mut State, detail: &JsValue) -> Result<(), String> {
+    let hash = get(detail, "sha256").as_string().ok_or("detail.sha256 is not a string")?;
+    let bytes = bytes(detail, MAX_MEDIA_BYTES)?;
+    let link = s.link.as_ref().ok_or("GridCraft is not in a room")?;
+    if !link.put_media(&hash, bytes) {
+        return Err(format!("the bytes don't hash to {hash}"));
+    }
     Ok(())
 }
 
