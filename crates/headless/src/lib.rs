@@ -3,9 +3,10 @@
 //! [`import`] opens a workbook file as `file.open` does and writes it into an empty room exactly
 //! as a person's seed does (`Session::collab_seed`). The room's `meta.schema` is [`SCHEMA`]. What
 //! the room leaves out is returned beside the snapshot: parts kept only for the file, and what the
-//! reader could not read. Before a snapshot is returned, it is read back into a workbook and
-//! compared with the one that was written (the schema gate). A workbook the room would hold
-//! differently is refused.
+//! reader could not read. The room records the parts too, and everyone who joins it is told.
+//!
+//! Before a snapshot is returned, it is read back into a workbook and compared with the one that
+//! was written (the schema gate). A workbook the room would hold differently is refused.
 //!
 //! [`export`] reads a room's snapshot as a person joining does and writes an `.xlsx`, or an
 //! `.xlsm` when the workbook holds a VBA project.
@@ -48,7 +49,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_input: 64 << 20, max_cells: 5_000_000, deadline: Duration::from_secs(120) }
+        Limits { max_input: 64 << 20, max_cells: 5_000_000, deadline: Duration::from_secs(90) }
     }
 }
 

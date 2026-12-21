@@ -26,7 +26,7 @@ use crate::conflict::{Notice, Pending, Tracker};
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS, SHEET_REST, WORKBOOK_REST};
 use crate::formula::{self, Book, SheetLines};
 use crate::media::Media;
-use crate::schema::{self, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
+use crate::schema::{self, LEFT_OUT_KEY, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
 
 /// The origin of the commit a flush makes for an undo step the engine recorded: one per step.
@@ -492,13 +492,18 @@ impl Replica {
             return Err(Error::NotEmpty);
         }
         let mut r = Replica::new(link, wb.clone());
-        loro(r.link.doc.get_map(schema::META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
+        let meta = r.link.doc.get_map(schema::META);
+        loro(meta.insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
+        let left_out = left_out(&wb);
+        if !left_out.is_empty() {
+            loro(meta.insert(LEFT_OUT_KEY, left_out.join("\n")))?;
+        }
         let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
         r.write(&blank, &wb, (&[], &[]), None, true)?;
         r.undo.clear();
         r.tracker.reset(&r.link.doc);
         r.listen();
-        Ok((r, left_out(&wb)))
+        Ok((r, left_out))
     }
 
     /// Joins a room: reads the model from what the document holds (nothing yet, for a room whose
@@ -524,6 +529,12 @@ impl Replica {
 
     pub fn link(&self) -> &Link {
         &self.link
+    }
+
+    /// What the workbook this room was seeded from held that the room doesn't, as its seed said
+    /// it: everyone who joins is told, not only the person who seeded it.
+    pub fn left_out(&self) -> Vec<String> {
+        map_string(&self.link.doc.get_map(schema::META), LEFT_OUT_KEY).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
     }
 
     /// The model the document last matched.

@@ -306,6 +306,15 @@ fn seeding_tells_the_person_what_co_editors_wont_get() {
     assert_eq!(left_out, ["macros from a newer GridCraft"]);
     let told = s.take_ui_requests().into_iter().any(|r| matches!(r, UiRequest::Message(m) if m.contains("macros from a newer GridCraft")));
     assert!(told, "the person is told, not only the caller");
+    let link = Link::new();
+    link.import(&s.collab_link(s.doc().unwrap().uid).unwrap().snapshot().unwrap()).unwrap();
+    let mut joiner = Session::new();
+    joiner.collab_join(link, "Room").unwrap();
+    let told = joiner
+        .take_ui_requests()
+        .into_iter()
+        .any(|r| matches!(r, UiRequest::Message(m) if m == "This shared workbook leaves out macros from a newer GridCraft."));
+    assert!(told, "everyone who joins is told too");
 }
 
 #[test]

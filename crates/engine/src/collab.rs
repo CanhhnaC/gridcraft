@@ -114,9 +114,14 @@ impl Session {
     }
 
     /// Opens the workbook a room holds (or a placeholder sheet until its first update arrives) as
-    /// a new document, in place of an untouched blank Book1 as `file.open` does. Returns its index.
+    /// a new document, in place of an untouched blank Book1 as `file.open` does, and tells the
+    /// person what the room's seed left out. Returns its index.
     pub fn collab_join(&mut self, link: Link, title: &str) -> Result<usize> {
         let (replica, wb) = Replica::join(link, |wb| prepare(wb, !wb.macros_read.is_empty())).map_err(|e| EngineError::Other(e.to_string()))?;
+        let left_out = replica.left_out();
+        if !left_out.is_empty() {
+            self.ui_requests.push(UiRequest::Message(format!("This shared workbook leaves out {}.", left_out.join("; "))));
+        }
         let mut d = DocState::new((*wb).clone(), None, title.to_string(), Trust::FromFile);
         d.collab = Mode::Edit;
         let doc = d.uid;
