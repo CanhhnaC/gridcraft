@@ -15,6 +15,27 @@
 //! A deleted line keeps its place, so a line inserted after it, or a reference to it, still has one.
 //! The sheet shows the first [`Axis::window`] visible lines; the original lines go on past the end
 //! of the sheet, so a deleted line leaves a fresh one at the bottom as a spreadsheet does.
+//!
+//! What two edits made at once give, once both replicas have both (R7; each rule has a test in the
+//! engine's `collab_structure` tests):
+//!
+//! | At once | Result |
+//! | --- | --- |
+//! | lines inserted at one place | all kept, together per insert, in one order on every replica |
+//! | the same line deleted twice | deleted once; overlapping deletes delete the union |
+//! | lines inserted among lines another deletes | the inserted lines stay, where the deleted ones were |
+//! | a cell edited on a line another deletes | the edit goes with the line (kept in the document, hidden) |
+//! | a cell edited or a formula typed below an insert | it moves down with its line; references follow their lines |
+//! | a reference to a line another deletes | `#REF!`, or a range end that moves in |
+//! | rows and columns | independent: both apply |
+//! | a row height or column width set on a moved line | it stays with its line |
+//! | a merge, rule, table or object written while lines move | kept where it was written: these fields are positional, last writer wins |
+//! | a line edit on a sheet another deletes | the sheet goes, with the edit |
+//!
+//! A formula range whose end line was deleted keeps naming that line in the document. The engine
+//! has already moved the end in, so a line inserted next to it later can read otherwise than the
+//! engine's edit gives: replicas keep such forms as fragile and check them on every line change
+//! (see the replica).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

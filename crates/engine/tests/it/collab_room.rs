@@ -1,7 +1,7 @@
 //! Sessions co-editing one workbook through their replicas, with the main check on: after every
 //! flush and every apply, each session's model equals a model read fresh from its document.
 
-use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, STRUCTURE_OFF, UNDO_OFF};
+use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, UNDO_OFF};
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{Session, UiRequest};
@@ -156,14 +156,16 @@ fn undo_cannot_take_back_another_persons_edit() {
 }
 
 #[test]
-fn inserting_rows_is_refused_and_shifting_cells_is_rewritten() {
+fn inserted_rows_and_shifted_cells_reach_the_other_session() {
     let (a, b) = pair();
     let mut p = [a, b];
     p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
-    for (id, params) in [("home.insertRows", json!({"rows": "1"})), ("home.deleteColumns", json!({"cols": "A"}))] {
-        let err = p[0].run(id, params).unwrap_err();
-        assert!(err.contains(STRUCTURE_OFF), "{id}: {err}");
-    }
+    p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
+    p[0].run("home.deleteColumns", json!({"cols": "A"})).unwrap();
+    exchange(&mut p);
+    assert_eq!(p[1].value(0, "A2"), Value::Number(2.0));
+    assert_eq!(p[1].value(0, "A3"), Value::Number(4.0));
+    p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
     p[0].run("home.insertCells", json!({"range": "A1", "shift": "down"})).unwrap();
     exchange(&mut p);
     assert_eq!(p[1].value(0, "A2"), Value::Number(1.0));

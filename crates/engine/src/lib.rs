@@ -114,6 +114,8 @@ struct OpenGroup {
     /// Where the recording was when the group began (`None` when nothing was recording): a
     /// rollback takes back the steps recorded since, as it takes back their edits.
     recorded: Option<(u64, u64)>,
+    /// How many line edits the document had logged for co-editing when the group began.
+    line_edits: usize,
 }
 
 /// Where the last [`Session::group_end`] or [`Session::group_rollback`] left its document: the
@@ -237,6 +239,10 @@ pub struct DocState {
     pub distinct_disclosed: Vec<(usize, usize, usize)>,
     /// Whether the workbook is co-edited in a room ([`collab`]).
     pub collab: collab::Mode,
+    /// While co-edited: the rows and columns inserted and deleted since the last flush (the sheet's
+    /// uid, the edit), which it writes as what they are. Whatever puts back an earlier workbook
+    /// cuts this back to where it was then.
+    pub line_edits: Vec<(u64, gridcraft_formula::adjust::Edit)>,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -410,6 +416,7 @@ impl DocState {
             go_to_recent: vec![],
             distinct_disclosed: vec![],
             collab: collab::Mode::Off,
+            line_edits: vec![],
         }
     }
     /// Report whether the current workbook differs from the last saved snapshot.
@@ -688,6 +695,9 @@ pub struct Session {
     /// keeps what it finds in `collab_violations`. Tests turn it on.
     pub collab_verify: bool,
     pub collab_violations: Vec<String>,
+    /// Cells an apply read again from the document because the engine's own edit for another
+    /// replica's lines left them other than the document reads (`Applied::redecoded`), in all.
+    pub collab_redecoded: usize,
 }
 
 /// The region a tag names (`pt-BR`, case and `_` insensitive); an error listing the valid tags
@@ -1027,6 +1037,7 @@ impl Session {
         let external_zoom = (self.depth == 0 && id != "macro.debug" && self.macro_debug.as_ref().is_some_and(|d| !d.stepping()))
             .then_some((self.prefs.default_zoom, self.default_zoom_writes));
         let mut before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
+        let line_edits_before = self.active().map_or(0, |d| d.line_edits.len());
         // A dry run inside this command that a panic cuts short leaves journaling paused and its
         // touch log open; the panic branch puts both back.
         let paused_before = self.journal_paused;
@@ -1114,6 +1125,7 @@ impl Session {
                 {
                     d.wb = wb.clone();
                     d.selection = sel.clone();
+                    d.line_edits.truncate(line_edits_before);
                     if let Some((undo, redo)) = history_before {
                         d.undo = undo;
                         d.redo = redo;
@@ -1279,6 +1291,7 @@ impl Session {
             selection: d.selection.clone(),
             redo: d.redo.clone(),
             recorded: self.recorder.as_ref().map(record::Recorder::mark),
+            line_edits: d.line_edits.len(),
         };
         let token = GroupToken { id: g.id, doc: g.doc };
         self.next_group = self.next_group.saturating_add(1);
@@ -1377,6 +1390,7 @@ impl Session {
         if restored {
             d.wb = g.wb;
         }
+        d.line_edits.truncate(g.line_edits);
         d.selection = g.selection;
         d.undo.truncate(g.start);
         d.redo = g.redo;

@@ -7,6 +7,9 @@
 //! `joiner` in a session that opened it from a snapshot (its tiles of 64 rows by 32 columns decode
 //! on first touch). The joiner also times taking one remote cell in through
 //! `Session::collab_import`. Run the modes in alternation for comparable numbers.
+//!
+//! With `--structure`, it then times inserting and deleting row 1 (every cell moves) five times
+//! each, and in `joiner` mode taking in a row the other session inserted at row 1.
 
 #![allow(clippy::disallowed_methods)] // a native-only benchmark: wasm never runs it
 
@@ -114,6 +117,32 @@ fn main() {
     }
     if !imports.is_empty() {
         println!("remote cell, collab_import (import, apply, recalc): {}", stats(&mut imports));
+    }
+    if has("--structure") {
+        let (mut inserts, mut deletes, mut remote) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            for (id, times) in [("home.insertRows", &mut inserts), ("home.deleteRows", &mut deletes)] {
+                let t = Instant::now();
+                s.execute(id, json!({"rows": "1"})).expect("a row edit");
+                times.push(t.elapsed());
+                if let Some(link) = s.collab_link(doc) {
+                    link.take_local();
+                }
+            }
+            if let Some(seeder) = other.as_mut() {
+                seeder.execute("home.insertRows", json!({"rows": "1"})).expect("insert");
+                let sdoc = seeder.doc().expect("a document").uid;
+                let update = seeder.collab_link(sdoc).expect("a link").take_local().expect("an update");
+                let t = Instant::now();
+                s.collab_import(doc, &update).expect("import");
+                remote.push(t.elapsed());
+            }
+        }
+        println!("insert row 1: {}", stats(&mut inserts));
+        println!("delete row 1: {}", stats(&mut deletes));
+        if !remote.is_empty() {
+            println!("remote insert row 1, collab_import: {}", stats(&mut remote));
+        }
     }
 }
 

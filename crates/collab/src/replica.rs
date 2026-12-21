@@ -11,7 +11,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
 use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
 use loro::event::{Diff, DiffEvent};
@@ -228,6 +228,20 @@ pub struct Applied {
 /// The sheets an apply moved lines in, by id: their lines before, and the edits that moved them.
 type Moved = HashMap<String, (Lines, Vec<Edit>)>;
 
+/// The cells whose formula's document form is fragile ([`crate::formula`]), by sheet id, each by
+/// its row and column. Only a form read from the document can be: a flush writes forms that name
+/// lines that show.
+type Fragile = HashMap<String, HashSet<(Line, Line)>>;
+
+/// Keeps `fragile` up to date with what was just read or written at `(row, col)` of sheet `id`.
+fn note(fragile: &mut Fragile, id: &str, at: (&Line, &Line), is: bool) {
+    if is {
+        fragile.entry(id.to_string()).or_default().insert((at.0.clone(), at.1.clone()));
+    } else if let Some(set) = fragile.get_mut(id) {
+        set.remove(&(at.0.clone(), at.1.clone()));
+    }
+}
+
 /// One sheet's rows and columns ([`crate::axis`]).
 #[derive(Clone, Debug)]
 struct Lines {
@@ -337,6 +351,7 @@ pub struct Replica {
     styles: Styles,
     written_styles: HashSet<String>,
     lines: HashMap<String, Lines>,
+    fragile: Fragile,
     inbox: Arc<Mutex<Inbox>>,
     events: Option<loro::Subscription>,
 }
@@ -352,6 +367,7 @@ impl Replica {
             styles: Styles::default(),
             written_styles: HashSet::new(),
             lines: HashMap::new(),
+            fragile: Fragile::new(),
             inbox: Arc::new(Mutex::new(Inbox::default())),
             events: None,
         }
@@ -480,7 +496,7 @@ impl Replica {
         let lines: HashMap<String, Lines> = names.iter().map(|(id, _)| (id.clone(), Lines::read(doc, id))).collect();
         let book = book(&names, |id| lines.get(id));
         for host in &book.sheets {
-            let sheet = read_sheet(doc, host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
+            let (sheet, _) = read_sheet(doc, host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
             wb.sheets.push(Arc::new(sheet));
         }
         if wb.sheets.is_empty() {
@@ -510,13 +526,15 @@ impl Replica {
         for (id, _) in &names {
             self.lines.insert(id.clone(), Lines::read(&doc, id));
         }
+        self.fragile.clear();
         let book = book(&names, |id| self.lines.get(id));
         for host in &book.sheets {
             let base = match local.get(host.id) {
                 Some(s) => Sheet { name: host.name.to_string(), cells: Default::default(), ..(**s).clone() },
                 None => Sheet::new(host.name),
             };
-            let sheet = read_sheet(&doc, host, &book, &base, &mut wb.styles, &mut self.styles);
+            let (sheet, fragile) = read_sheet(&doc, host, &book, &base, &mut wb.styles, &mut self.styles);
+            self.fragile.insert(host.id.to_string(), fragile);
             self.ids.insert(sheet.uid.get(), host.id.to_string());
             wb.sheets.push(Arc::new(sheet));
         }
@@ -580,11 +598,12 @@ impl Replica {
             let map = doc.get_map(&*schema::cells_root(id, *tile));
             let sheet = Arc::make_mut(&mut wb.sheets[si]);
             for key in keys {
-                let Some(at) = located(host, key, *tile) else { continue };
-                let cell = map_string(&map, key).and_then(|text| {
+                let (Some(at), Some((row, col))) = (located(host, key, *tile), schema::parse_cell_key(key)) else { continue };
+                let (cell, fragile) = map_string(&map, key).map_or((None, false), |text| {
                     let cache = &mut self.styles;
-                    cell_from(&text, Some(host), &book, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)))
+                    cell_from(&text, (at, Some(host)), &book, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)))
                 });
+                note(&mut self.fragile, id, (&row, &col), fragile && cell.is_some());
                 match cell {
                     Some(cell) => sheet.cells.set(at, cell),
                     None => {
@@ -646,7 +665,8 @@ impl Replica {
                 Some(s) => Arc::new(Sheet { name: name.clone(), ..(**s).clone() }),
                 None => {
                     let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
-                    let sheet = read_sheet(doc, host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
+                    let (sheet, fragile) = read_sheet(doc, host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
+                    self.fragile.insert(id.clone(), fragile);
                     self.ids.insert(sheet.uid.get(), id.clone());
                     loaded.insert(id.clone());
                     Arc::new(sheet)
@@ -698,28 +718,29 @@ impl Replica {
             }
             applied.edits.push((si, edits.clone()));
         }
+        applied.macros |= fields_from_doc(doc, wb, &self.ids);
         let names = sheet_names(&self.ids, wb);
         let book_now = book(&names, |id| self.lines.get(id));
         for (id, (old, _)) in &moved {
             let (Some(si), Some(host)) = (self.index_of(wb, id), book_now.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
-            let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
-            let mut sheet = fields::sheet_from(&wb.sheets[si], SHEET_REST, &crdt);
+            let mut sheet = (*wb.sheets[si]).clone();
             sheet.rows = read_formats(doc, id, true, host.rows, &mut wb.styles, &mut self.styles);
             sheet.cols = read_formats(doc, id, false, host.cols, &mut wb.styles, &mut self.styles);
             let back = (host.rows.returned(&old.rows), host.cols.returned(&old.cols));
             if !back.0.is_empty() || !back.1.is_empty() {
-                read_returned(doc, host, &book_now, back, &mut sheet, (&mut wb.styles, &mut self.styles));
+                read_returned(doc, (host, &book_now), back, &mut sheet, (&mut wb.styles, &mut self.styles), &mut self.fragile);
             }
             wb.sheets[si] = Arc::new(sheet);
         }
         Some(moved)
     }
 
-    /// Reads again from the document every formula cell whose text the apply may have changed:
-    /// those the engine's edits rewrote, and those whose references name sheets or lines other
-    /// replicas renamed, deleted or moved (`before`: the model and its sheet names before). The
-    /// document's form is what counts; the engine's rewrite stands where they agree. Returns how
-    /// many cells the document changed.
+    /// Reads again from the document every cell the apply may have left other than the document
+    /// gives it: formula and Python cells the engine's edits rewrote, formulas whose references
+    /// name sheets or lines other replicas renamed, deleted or moved (`before`: the model and its
+    /// sheet names before), and the cells whose form is fragile. The document's form is what
+    /// counts; the engine's rewrite stands where they agree. Returns how many cells the document
+    /// changed.
     fn redecode(&mut self, doc: &LoroDoc, (was, old_names): &(Workbook, Vec<(String, String)>), wb: &mut Workbook, moved: &Moved) -> usize {
         let names = sheet_names(&self.ids, wb);
         let lines = &self.lines;
@@ -735,18 +756,41 @@ impl Replica {
             };
             let edits: &[Edit] = moved.get(id).map_or(&[], |(_, e)| e);
             for (q, cell) in sheet.cells.iter() {
-                let (Some(f), Some(at)) = (cell.formula.as_deref(), forward(q, edits)) else { continue };
-                let after = wb.sheets[si].cells.get(at).and_then(|c| c.formula.as_deref()).map(|f| f.text.as_str());
+                if cell.formula.is_none() && cell.py.is_none() {
+                    continue;
+                }
+                let Some(at) = forward(q, edits) else { continue };
+                let after = wb.sheets[si].cells.get(at);
                 let reads = || {
+                    let f = cell.formula.as_deref()?;
                     f.with_expr(|e| formula::encode(&f.text, Some(e), host_old, &old))
                         .flatten()
                         .and_then(|form| formula::decode(&form, host_now, &now))
+                        .map(|(text, _)| text)
                 };
-                if after != Some(f.text.as_str()) || reads().is_some_and(|text| Some(text.as_str()) != after) {
+                let text = after.and_then(|c| c.formula.as_deref()).map(|f| f.text.as_str());
+                if !same_cell(after, Some(cell)) || reads().is_some_and(|t| Some(t.as_str()) != text) {
                     stale.push((si, at));
                 }
             }
         }
+        for (id, cells) in &mut self.fragile {
+            let (Some(si), Some(host)) =
+                (wb.sheets.iter().position(|s| self.ids.get(&s.uid.get()) == Some(id)), now.sheets.iter().find(|s| s.id == id.as_str()))
+            else {
+                cells.clear();
+                continue;
+            };
+            cells.retain(|(row, col)| match (host.rows.index_of(row), host.cols.index_of(col)) {
+                (Some(r), Some(c)) => {
+                    stale.push((si, CellRef::new(r, c)));
+                    true
+                }
+                _ => false,
+            });
+        }
+        stale.sort_unstable();
+        stale.dedup();
         let styles_map = doc.get_map(schema::STYLES);
         let mut interned: HashMap<String, StyleId> = HashMap::new();
         let mut changed = 0;
@@ -756,12 +800,14 @@ impl Replica {
             let tile = schema::tile_of((host.rows.root(&row), host.cols.root(&col)));
             let text = map_string(&doc.get_map(&*schema::cells_root(host.id, tile)), &schema::cell_key(&row, &col));
             let cache = &mut self.styles;
-            let cell =
-                text.and_then(|t| cell_from(&t, Some(host), &now, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k))));
-            let sheet = Arc::make_mut(&mut wb.sheets[si]);
-            if sheet.cells.get(at) == cell.as_ref() {
+            let (cell, fragile) = text.map_or((None, false), |t| {
+                cell_from(&t, (at, Some(host)), &now, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)))
+            });
+            note(&mut self.fragile, host.id, (&row, &col), fragile && cell.is_some());
+            if same_cell(wb.sheets[si].cells.get(at), cell.as_ref()) {
                 continue;
             }
+            let sheet = Arc::make_mut(&mut wb.sheets[si]);
             changed += 1;
             match cell {
                 Some(cell) => sheet.cells.set(at, cell),
@@ -951,15 +997,59 @@ impl Replica {
                     flush.formats(rows, a, b, &mut self.styles)?;
                 }
             }
-            flush.cells(o, sheet, &mut self.styles)?;
-            for named in self.styles.take_new() {
-                if self.written_styles.insert(named.key.clone()) && styles_map.get(&named.key).is_none() {
-                    loro(styles_map.insert(&named.key, named.json))?;
+            flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default())?;
+        }
+        if !edits.is_empty() {
+            for sheet in &new.sheets {
+                let Some(host) = self.ids.get(&sheet.uid.get()).and_then(|id| book.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
+                if let Some(fragile) = self.fragile.get_mut(host.id).filter(|f| !f.is_empty()) {
+                    settle(doc, (host, &book), sheet, &new.styles, &mut self.styles, fragile)?;
                 }
+            }
+        }
+        for named in self.styles.take_new() {
+            if self.written_styles.insert(named.key.clone()) && styles_map.get(&named.key).is_none() {
+                loro(styles_map.insert(&named.key, named.json))?;
             }
         }
         Ok(names)
     }
+}
+
+/// After this replica moved lines: writes `sheet`'s cells whose fragile form now reads other than
+/// the model has them, as the model has them. The engine's edit is what this replica did, so its
+/// result stands; a form that still reads the same stays (fragile while it names a hidden line).
+fn settle(
+    doc: &LoroDoc,
+    (host, book): (&SheetLines<'_>, &Book<'_>),
+    sheet: &Sheet,
+    table: &StyleTable,
+    styles: &mut Styles,
+    fragile: &mut HashSet<(Line, Line)>,
+) -> Result<(), Error> {
+    let styles_map = doc.get_map(schema::STYLES);
+    let mut scratch = table.clone();
+    let mut interned: HashMap<String, StyleId> = HashMap::new();
+    let mut write: Vec<CellRef> = Vec::new();
+    fragile.retain(|(row, col)| {
+        let (Some(r), Some(c)) = (host.rows.index_of(row), host.cols.index_of(col)) else { return false };
+        let at = CellRef::new(r, c);
+        let tile = schema::tile_of((host.rows.root(row), host.cols.root(col)));
+        let text = map_string(&doc.get_map(&*schema::cells_root(host.id, tile)), &schema::cell_key(row, col));
+        let (cell, is) = text.map_or((None, false), |t| {
+            cell_from(&t, (at, Some(host)), book, &mut scratch, &mut interned, |k| styles.style(k, || map_string(&styles_map, k)))
+        });
+        let text = |c: Option<&Cell>| c.and_then(|c| c.formula.as_deref()).map(|f| f.text.clone());
+        if text(cell.as_ref()) != text(sheet.cells.get(at)) {
+            write.push(at);
+        }
+        is
+    });
+    let mut w = Writer::new(doc, host.id, fragile);
+    for at in write {
+        w.put(host, at, sheet.cells.get(at).map(|c| cell_text(styles, table, c, host.id, book)))?;
+    }
+    Ok(())
 }
 
 /// A flush of one sheet: its lines now, the workbook's, its styles, and the line edits made on it.
@@ -974,9 +1064,9 @@ struct Flush<'a> {
 impl Flush<'_> {
     /// Writes the cells that changed since `old`. With no line edits the store's own diff gives
     /// them; otherwise every cell is checked but one that only moved, which keeps its key.
-    fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles) -> Result<(), Error> {
+    fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles, fragile: &mut HashSet<(Line, Line)>) -> Result<(), Error> {
         let id = self.host.id;
-        let mut w = Writer { doc: self.doc, id, tiles: self.doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new() };
+        let mut w = Writer::new(self.doc, id, fragile);
         let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
         if self.edits.is_empty() {
             for at in new.cells.diff(&old.cells) {
@@ -1044,11 +1134,11 @@ impl Flush<'_> {
 /// tiles they can be in.
 fn read_returned(
     doc: &LoroDoc,
-    host: &SheetLines<'_>,
-    book: &Book<'_>,
+    (host, book): (&SheetLines<'_>, &Book<'_>),
     back: (Vec<Line>, Vec<Line>),
     sheet: &mut Sheet,
     styles: (&mut StyleTable, &mut Styles),
+    fragile: &mut Fragile,
 ) {
     let rows: HashSet<Line> = back.0.into_iter().collect();
     let cols: HashSet<Line> = back.1.into_iter().collect();
@@ -1063,10 +1153,13 @@ fn read_returned(
         &tiles,
         styles,
         |r, c| rows.contains(r) || cols.contains(c),
-        |at, cell| match cell {
-            Some(cell) => cells.set(at, cell),
-            None => {
-                cells.remove(at);
+        |at, lines, (cell, is)| {
+            note(fragile, host.id, lines, is && cell.is_some());
+            match cell {
+                Some(cell) => cells.set(at, cell),
+                None => {
+                    cells.remove(at);
+                }
             }
         },
     );
@@ -1078,11 +1171,20 @@ struct Writer<'a> {
     id: &'a str,
     tiles: LoroMap,
     maps: HashMap<(u32, u32), LoroMap>,
+    /// The sheet's cells whose form is fragile: a cell put here no longer is.
+    fragile: &'a mut HashSet<(Line, Line)>,
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
+    fn new(doc: &'a LoroDoc, id: &'a str, fragile: &'a mut HashSet<(Line, Line)>) -> Writer<'a> {
+        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile }
+    }
+
     fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, text: Option<String>) -> Result<(), Error> {
         let (Some(row), Some(col)) = (lines.rows.line_at(at.row), lines.cols.line_at(at.col)) else { return Ok(()) };
+        if !self.fragile.is_empty() {
+            self.fragile.remove(&(row.clone(), col.clone()));
+        }
         let (key, tile) = (schema::cell_key(&row, &col), schema::tile_of((lines.rows.root(&row), lines.cols.root(&col))));
         let map = match self.maps.get(&tile) {
             Some(m) => m.clone(),
@@ -1104,6 +1206,30 @@ impl Writer<'_> {
             None => loro(map.delete(&key)),
         }
     }
+}
+
+/// Takes from the document every field of `wb` and its sheets that differs from it: the engine's
+/// edit for another replica's lines rewrote references and moved what sits on the sheets, and
+/// where the document holds other (a field written by someone who hadn't seen those lines), it is
+/// what counts. Returns whether macros changed.
+fn fields_from_doc(doc: &LoroDoc, wb: &mut Workbook, ids: &HashMap<u64, String>) -> bool {
+    let differing = |model: &Fields, crdt: &Fields, keys: &[&'static str]| -> Vec<&'static str> {
+        keys.iter().copied().filter(|k| model.get(*k) != crdt.get(*k)).collect()
+    };
+    for si in 0..wb.sheets.len() {
+        let Some(id) = ids.get(&wb.sheets[si].uid.get()) else { continue };
+        let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
+        let keys = differing(&fields::sheet_json(&wb.sheets[si]), &crdt, SHEET_REST);
+        if !keys.is_empty() {
+            wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &keys, &crdt));
+        }
+    }
+    let crdt = read_fields(&doc.get_map(schema::WORKBOOK));
+    let keys = differing(&fields::workbook_json(wb), &crdt, WORKBOOK_REST);
+    if !keys.is_empty() {
+        *wb = fields::workbook_from(wb, &keys, &crdt);
+    }
+    keys.contains(&"macros")
 }
 
 /// The room's sheets, (id, name) in tab order.
@@ -1219,15 +1345,32 @@ pub(crate) fn display_names(raw: &[Option<String>]) -> Vec<String> {
         .collect()
 }
 
+/// The cell `text` gives at `at` on sheet `host`, and whether its formula's form is fragile. A
+/// legacy array's range is kept by its size: it starts at the cell that holds it, wherever its
+/// lines have gone.
 fn cell_from(
     text: &str,
-    host: Option<&SheetLines<'_>>,
+    (at, host): (CellRef, Option<&SheetLines<'_>>),
     book: &Book<'_>,
     table: &mut StyleTable,
     interned: &mut HashMap<String, StyleId>,
     style: impl FnOnce(&str) -> Option<Style>,
-) -> Option<Cell> {
-    let d = cells::decode(text, |form| formula::decode(form, host?, book))?;
+) -> (Option<Cell>, bool) {
+    let mut fragile = false;
+    let Some(mut d) = cells::decode(text, |form| {
+        let (text, is) = formula::decode(form, host?, book)?;
+        fragile = is;
+        Some(text)
+    }) else {
+        return (None, false);
+    };
+    if let Some(f) = d.formula.as_mut()
+        && let Some(r) = f.array
+    {
+        let end =
+            CellRef::new(at.row.saturating_add(r.end.row.saturating_sub(r.start.row)), at.col.saturating_add(r.end.col.saturating_sub(r.start.col)));
+        f.array = end.is_valid().then(|| RangeRef::new(at, end));
+    }
     let style = match d.style {
         None => StyleId::DEFAULT,
         Some(key) => match interned.get(&key) {
@@ -1240,7 +1383,21 @@ fn cell_from(
         },
     };
     let cell = Cell { value: d.value, formula: d.formula.map(Arc::new), style, py: d.py.map(Arc::new) };
-    (!cell.is_blank()).then_some(cell)
+    ((!cell.is_blank()).then_some(cell), fragile)
+}
+
+/// Whether two cells hold the same as the document keeps it: a formula's result is not compared.
+fn same_cell(a: Option<&Cell>, b: Option<&Cell>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            fn formula(c: &Cell) -> Option<(&str, Option<RangeRef>, bool)> {
+                c.formula.as_deref().map(|f| (f.text.as_str(), f.array, f.dynamic))
+            }
+            formula(a) == formula(b) && a.style == b.style && a.py == b.py && (a.formula.is_some() || a.value == b.value)
+        }
+        _ => false,
+    }
 }
 
 /// Where the cell keyed `key` in `tile` shows; `None` when one of its lines doesn't, or the key
@@ -1268,7 +1425,8 @@ fn read_formats(doc: &LoroDoc, id: &str, rows: bool, axis: &Axis, table: &mut St
 }
 
 /// Reads the cells of `tiles` on sheet `host` that `wanted` picks by their lines, at the places
-/// those lines have now, and hands each to `put` (`None` for one that doesn't read).
+/// those lines have now, and hands each to `put` with its lines (`None` for one that doesn't read,
+/// and whether its formula's form is fragile).
 fn read_cells(
     doc: &LoroDoc,
     host: &SheetLines<'_>,
@@ -1276,7 +1434,7 @@ fn read_cells(
     tiles: &[(u32, u32)],
     (table, cache): (&mut StyleTable, &mut Styles),
     mut wanted: impl FnMut(&Line, &Line) -> bool,
-    mut put: impl FnMut(CellRef, Option<Cell>),
+    mut put: impl FnMut(CellRef, (&Line, &Line), (Option<Cell>, bool)),
 ) {
     let styles_map = doc.get_map(schema::STYLES);
     let mut interned: HashMap<String, StyleId> = HashMap::new();
@@ -1287,7 +1445,8 @@ fn read_cells(
                 return;
             }
             let (Some(at), ValueOrContainer::Value(LoroValue::String(text))) = (located(host, key, tile), value) else { return };
-            put(at, cell_from(&text, Some(host), book, table, &mut interned, |k| cache.style(k, || map_string(&styles_map, k))));
+            let read = cell_from(&text, (at, Some(host)), book, table, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)));
+            put(at, (&row, &col), read);
         });
     }
 }
@@ -1298,13 +1457,22 @@ fn tiles_of(doc: &LoroDoc, id: &str) -> Vec<(u32, u32)> {
     tiles
 }
 
-/// Sheet `host` as the document has it, over `base`'s identity and view state.
-fn read_sheet(doc: &LoroDoc, host: &SheetLines<'_>, book: &Book<'_>, base: &Sheet, table: &mut StyleTable, cache: &mut Styles) -> Sheet {
+/// Sheet `host` as the document has it, over `base`'s identity and view state, with the cells whose
+/// formula's form is fragile.
+fn read_sheet(
+    doc: &LoroDoc,
+    host: &SheetLines<'_>,
+    book: &Book<'_>,
+    base: &Sheet,
+    table: &mut StyleTable,
+    cache: &mut Styles,
+) -> (Sheet, HashSet<(Line, Line)>) {
     let crdt = read_fields(&doc.get_map(&*schema::sheet_root(host.id)));
     let mut sheet = fields::sheet_from(base, SHEET_REST, &crdt);
     sheet.rows = read_formats(doc, host.id, true, host.rows, table, cache);
     sheet.cols = read_formats(doc, host.id, false, host.cols, table, cache);
     let cells = &mut sheet.cells;
+    let mut fragile = HashSet::new();
     read_cells(
         doc,
         host,
@@ -1312,13 +1480,16 @@ fn read_sheet(doc: &LoroDoc, host: &SheetLines<'_>, book: &Book<'_>, base: &Shee
         &tiles_of(doc, host.id),
         (table, cache),
         |_, _| true,
-        |at, cell| {
+        |at, (row, col), (cell, is)| {
             if let Some(cell) = cell {
                 cells.set(at, cell);
+                if is {
+                    fragile.insert((row.clone(), col.clone()));
+                }
             }
         },
     );
-    sheet
+    (sheet, fragile)
 }
 
 fn left_out(wb: &Workbook) -> Vec<String> {

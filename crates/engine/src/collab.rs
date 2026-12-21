@@ -5,10 +5,12 @@
 //! then applies what other replicas sent: an apply makes no undo step, writes nothing back, and a
 //! panic in it leaves the model as it was and stops co-editing that workbook.
 //!
-//! Phase 1 limits, each refused with a message instead of being half supported:
-//! - Undo and Redo: a snapshot undo would also take back other people's edits.
-//! - Inserting or deleting rows or columns: cells are keyed by their original row and column, and
-//!   a shift would rewrite every cell after it.
+//! Rows and columns inserted or deleted travel as what they are: each command logs the line edits
+//! it made ([`DocState::line_edits`]) and the flush writes them, and another replica's arrive as
+//! edits the engine makes itself ([`crate::cmd::sheet::apply_line_edits`]).
+//!
+//! Still refused with a message instead of being half supported: Undo and Redo, because a snapshot
+//! undo would also take back other people's edits.
 
 use std::sync::Arc;
 
@@ -20,7 +22,6 @@ use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session,
 pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Presence, SCHEMA, View, loro};
 
 pub const UNDO_OFF: &str = "Undo and Redo aren't available while co-editing yet.";
-pub const STRUCTURE_OFF: &str = "Inserting or deleting rows or columns isn't available while co-editing yet.";
 pub const READ_ONLY: &str = "You can view this workbook but not edit it in this room.";
 
 /// How a document takes part in a room.
@@ -111,6 +112,7 @@ impl Session {
         self.collab.retain(|c| c.doc != doc);
         if let Some(d) = self.docs.iter_mut().find(|d| d.uid == doc) {
             d.collab = Mode::Off;
+            d.line_edits.clear();
         }
     }
 
@@ -151,10 +153,10 @@ impl Session {
         self.collab.retain(|c| self.docs.iter().any(|d| d.uid == c.doc && d.collab != Mode::Off));
         for ci in 0..self.collab.len() {
             let doc = self.collab[ci].doc;
-            if self.collab[ci].stopped.is_none()
-                && !self.in_group(doc)
-                && let Some(di) = self.document_index(doc)
-            {
+            let Some(di) = self.document_index(doc) else { continue };
+            if self.collab[ci].stopped.is_some() {
+                self.docs[di].line_edits.clear();
+            } else if !self.in_group(doc) {
                 self.sync_doc(ci, di);
             }
         }
@@ -163,8 +165,10 @@ impl Session {
     fn sync_doc(&mut self, ci: usize, di: usize) {
         let c = &mut self.collab[ci];
         let d = &mut self.docs[di];
+        let flushed = if d.collab == Mode::Edit { c.replica.flush(&d.wb, &d.line_edits) } else { Ok(false) };
+        d.line_edits.clear();
         if d.collab == Mode::Edit {
-            if let Err(e) = c.replica.flush(&d.wb, &[]) {
+            if let Err(e) = flushed {
                 let why = e.to_string();
                 c.stopped = Some(why.clone());
                 self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
@@ -183,18 +187,17 @@ impl Session {
         let before = d.wb.clone();
         let calc = &mut d.calc;
         let replica = &mut c.replica;
+        let mut redecoded = 0;
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replica.apply(
-                &before,
-                |_, _, _| false,
-                |wb, applied| {
-                    prepare(wb, applied.macros);
-                    recalc(calc, wb, applied);
-                },
-            )
+            replica.apply(&before, crate::cmd::sheet::apply_line_edits, |wb, applied| {
+                redecoded = applied.redecoded;
+                prepare(wb, applied.macros);
+                recalc(calc, wb, applied);
+            })
         }));
         match applied {
             Ok(Ok(Some(wb))) => {
+                self.collab_redecoded += redecoded;
                 self.take_applied(di, &before, wb);
                 self.verify(ci, di, "apply");
             }
@@ -280,7 +283,17 @@ pub(crate) fn refusal(s: &Session, spec: &crate::CommandSpec) -> Option<&'static
     (d.collab == Mode::Read && spec.undoable).then_some(READ_ONLY)
 }
 
-pub(crate) fn refuses_edits(d: &DocState, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
+/// Logs the rows and columns a command inserted or deleted (`edits`, by sheet name, as the command
+/// made them; `after`, the workbook it made) for the next flush of a co-edited document.
+pub(crate) fn log_line_edits(d: &mut DocState, after: &Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) {
     use gridcraft_formula::adjust::Edit;
-    d.collab != Mode::Off && edits.iter().any(|(_, e)| matches!(e, Edit::Insert { .. } | Edit::Delete { .. }))
+    if d.collab != Mode::Edit {
+        return;
+    }
+    for (name, e) in edits.iter().filter(|(_, e)| matches!(e, Edit::Insert { .. } | Edit::Delete { .. })) {
+        let uid = [after, &*d.wb].into_iter().find_map(|wb| wb.sheets.iter().find(|s| s.name == *name).map(|s| s.uid.get()));
+        if let Some(uid) = uid {
+            d.line_edits.push((uid, e.clone()));
+        }
+    }
 }
