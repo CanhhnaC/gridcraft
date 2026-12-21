@@ -205,14 +205,11 @@ pub struct Replica {
     styles: Styles,
     written_styles: HashSet<String>,
     inbox: Arc<Mutex<Inbox>>,
-    _events: loro::Subscription,
+    events: Option<loro::Subscription>,
 }
 
 impl Replica {
-    fn attach(link: Link, synced: Arc<Workbook>) -> Replica {
-        let inbox = Arc::new(Mutex::new(Inbox::default()));
-        let sink = inbox.clone();
-        let events = link.doc.subscribe_root(Arc::new(move |e: DiffEvent<'_>| lock(&sink).take(&e)));
+    fn new(link: Link, synced: Arc<Workbook>) -> Replica {
         Replica {
             link,
             synced,
@@ -220,9 +217,16 @@ impl Replica {
             next_sheet: 0,
             styles: Styles::default(),
             written_styles: HashSet::new(),
-            inbox,
-            _events: events,
+            inbox: Arc::new(Mutex::new(Inbox::default())),
+            events: None,
         }
+    }
+
+    /// Starts collecting what imports change. Loro builds an event for every container a commit
+    /// touches once anything listens, so seeding listens only after its writes.
+    fn listen(&mut self) {
+        let sink = self.inbox.clone();
+        self.events = Some(self.link.doc.subscribe_root(Arc::new(move |e: DiffEvent<'_>| lock(&sink).take(&e))));
     }
 
     /// Starts a room from `wb`: writes all of it to the empty document. Only one replica of a room
@@ -232,10 +236,11 @@ impl Replica {
         if !link.doc.oplog_vv().is_empty() {
             return Err(Error::NotEmpty);
         }
-        let mut r = Replica::attach(link, wb.clone());
+        let mut r = Replica::new(link, wb.clone());
         loro(r.link.doc.get_map(schema::META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
         let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
         r.write(&blank, &wb, true)?;
+        r.listen();
         Ok((r, left_out(&wb)))
     }
 
@@ -249,7 +254,8 @@ impl Replica {
         {
             return Err(Error::Schema(s));
         }
-        let mut r = Replica::attach(link, Arc::new(Workbook::new()));
+        let mut r = Replica::new(link, Arc::new(Workbook::new()));
+        r.listen();
         let mut wb = (*r.synced).clone();
         r.reload(&mut wb);
         finish(&mut wb);
@@ -335,6 +341,11 @@ impl Replica {
             wb.sheets.push(Arc::new(Sheet::new("Sheet1")));
         }
         wb
+    }
+
+    /// The id the room knows `sheet` by, once it is written.
+    pub fn sheet_id(&self, sheet: &Sheet) -> Option<&str> {
+        self.ids.get(&sheet.uid.get()).map(String::as_str)
     }
 
     fn id_of(&self, sheet: &Sheet) -> Option<&String> {
