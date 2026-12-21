@@ -1,6 +1,11 @@
 //! The Loro behaviour GridCraft's co-editing layer is built on: a workbook's values cross
 //! replicas as bytes, and undo takes back only this replica's own edits.
 
+mod hostile;
+mod merge;
+mod peer;
+mod replica;
+
 use gridcraft_collab::loro::{ExportMode, LoroDoc, LoroValue, UndoManager};
 use gridcraft_core::{CellRef, Value};
 use gridcraft_model::Sheet;

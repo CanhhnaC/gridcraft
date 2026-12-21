@@ -10,7 +10,11 @@ workspace = true
 
 [dependencies]
 loro = { workspace = true }
+gridcraft-core = { workspace = true }
+gridcraft-formula = { workspace = true }
 gridcraft-model = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 gridcraft-core = { workspace = true }

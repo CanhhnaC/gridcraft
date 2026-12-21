@@ -3370,8 +3370,11 @@ name = "gridcraft-collab"
 version = "0.20.0"
 dependencies = [
  "gridcraft-core",
+ "gridcraft-formula",
  "gridcraft-model",
  "loro",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
