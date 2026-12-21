@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 gridcraft-engine = { workspace = true }
+gridcraft-collab = { workspace = true }
 gridcraft-ui-egui = { workspace = true }
 # The host messages (storytold/craft-libs): one contract and one bridge for the web builds.
 # The page command API (storytold/craft-libs#413): window.gridcraft over the control channel.
