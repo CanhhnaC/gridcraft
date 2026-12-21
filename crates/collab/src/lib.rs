@@ -8,11 +8,13 @@ pub use loro;
 
 mod cells;
 mod fields;
+mod presence;
 mod replica;
 pub mod schema;
 mod styles;
 mod view;
 
+pub use presence::Presence;
 pub use replica::{Applied, Error, LOCAL_ORIGIN, Link, Replica};
 pub use schema::SCHEMA;
 pub use view::View;

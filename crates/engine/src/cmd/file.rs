@@ -34,6 +34,16 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
+/// Closes the only workbook when it is an untouched blank Book1, as Excel does when another
+/// workbook opens in its place.
+pub(crate) fn close_untouched_blank(s: &mut Session) {
+    if s.documents().len() == 1
+        && s.active().is_some_and(|d| d.path.is_none() && !d.is_dirty() && d.undo.is_empty() && d.wb.sheets.iter().all(|sh| sh.cells.is_empty()))
+    {
+        s.close_document(0);
+    }
+}
+
 /// Create a blank or sample workbook using the session region before its first calculation.
 fn new_workbook(s: &mut Session, p: &Json) -> Result<Json> {
     let i = match str_param(p, "sample") {
@@ -112,12 +122,7 @@ fn open(s: &mut Session, p: &Json) -> Result<Json> {
     // workbook decrypted with its password, so Save never replaces the encrypted original with
     // an unprotected copy.
     let path = str_param(p, "path").filter(|_| !imported && !encrypted && !read_only).map(str::to_string);
-    // Replace an untouched blank Book1 like Excel does.
-    if s.documents().len() == 1
-        && s.active().is_some_and(|d| d.path.is_none() && !d.is_dirty() && d.undo.is_empty() && d.wb.sheets.iter().all(|sh| sh.cells.is_empty()))
-    {
-        s.close_document(0);
-    }
+    close_untouched_blank(s);
     // Someone else may have made the file: its active content asks before it runs.
     let mut doc = DocState::new(wb, path, title, crate::Trust::FromFile);
     if read_only {

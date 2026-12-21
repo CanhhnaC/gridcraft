@@ -2,7 +2,7 @@
 //! flush and every apply, each session's model equals a model read fresh from its document.
 
 use gridcraft_engine::Session;
-use gridcraft_engine::collab::{Link, Mode, READ_ONLY, STRUCTURE_OFF, UNDO_OFF};
+use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, STRUCTURE_OFF, UNDO_OFF};
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
 use serde_json::{Value as Json, json};
@@ -266,10 +266,30 @@ fn presence_names_the_sheet_by_its_room_id() {
     p[0].run("home.insertSheet", json!({"name": "Two"})).unwrap();
     exchange(&mut p);
     p[0].run("selection.set", json!({"range": "C5"})).unwrap();
-    let (sheet, cell) = p[0].s.collab_presence(p[0].doc).unwrap();
-    assert_eq!(cell, CellRef::parse("C5").unwrap());
-    let at = p[1].s.collab_sheet_index(p[1].doc, &sheet).unwrap();
+    let bytes = p[0].s.collab_presence(p[0].doc).unwrap().to_bytes();
+    let seen = Presence::from_bytes(&bytes).unwrap();
+    assert_eq!(seen.cell, CellRef::parse("C5").unwrap());
+    let at = p[1].s.collab_sheet_index(p[1].doc, &seen.sheet).unwrap();
     assert_eq!(p[1].wb().sheets[at].name, p[0].wb().sheets[p[0].wb().active_sheet()].name);
+}
+
+#[test]
+fn joining_replaces_an_untouched_blank_workbook_only() {
+    let (a, _b) = pair();
+    let room = || {
+        let link = Link::new();
+        link.import(&a.snapshot()).unwrap();
+        link
+    };
+    let mut blank = Session::new();
+    blank.new_workbook();
+    let i = blank.collab_join(room(), "Room").unwrap();
+    assert_eq!((i, blank.documents().len()), (0, 1), "the blank Book1 gave way to the room");
+    let mut busy = Session::new();
+    busy.new_workbook();
+    busy.execute("cell.set", json!({"cell": "A1", "input": "mine"})).unwrap();
+    busy.collab_join(room(), "Room").unwrap();
+    assert_eq!(busy.documents().len(), 2, "a workbook with content stays open");
 }
 
 #[test]

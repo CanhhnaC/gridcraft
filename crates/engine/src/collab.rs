@@ -13,12 +13,11 @@
 use std::sync::Arc;
 
 use gridcraft_collab::{Applied, Replica};
-use gridcraft_core::CellRef;
 use gridcraft_model::Workbook;
 
 use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session, Trust, UiRequest};
 
-pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, SCHEMA, View, loro};
+pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Presence, SCHEMA, View, loro};
 
 pub const UNDO_OFF: &str = "Undo and Redo aren't available while co-editing yet.";
 pub const STRUCTURE_OFF: &str = "Inserting or deleting rows or columns isn't available while co-editing yet.";
@@ -72,12 +71,13 @@ impl Session {
     }
 
     /// Opens the workbook a room holds (or a placeholder sheet until its first update arrives) as
-    /// a new document. Returns its index.
+    /// a new document, in place of an untouched blank Book1 as `file.open` does. Returns its index.
     pub fn collab_join(&mut self, link: Link, title: &str) -> Result<usize> {
         let (replica, wb) = Replica::join(link, |wb| prepare(wb, !wb.macros_read.is_empty())).map_err(|e| EngineError::Other(e.to_string()))?;
         let mut d = DocState::new((*wb).clone(), None, title.to_string(), Trust::FromFile);
         d.collab = Mode::Edit;
         let doc = d.uid;
+        crate::cmd::file::close_untouched_blank(self);
         let i = self.add_document(d);
         self.collab.push(CoEdit { doc, replica, stopped: None });
         self.collab_sync();
@@ -125,11 +125,11 @@ impl Session {
 
     /// Where this person is in `doc`, as other replicas can find it: the active sheet's id in the
     /// room and the active cell.
-    pub fn collab_presence(&self, doc: u64) -> Option<(String, CellRef)> {
+    pub fn collab_presence(&self, doc: u64) -> Option<Presence> {
         let c = self.coedit(doc)?;
         let d = self.docs.iter().find(|d| d.uid == doc)?;
         let sheet = d.wb.sheets.get(d.wb.active_sheet())?;
-        Some((c.replica.sheet_id(sheet)?.to_string(), d.selection.active))
+        Some(Presence { sheet: c.replica.sheet_id(sheet)?.to_string(), cell: d.selection.active })
     }
 
     /// The index in `doc`'s workbook of the sheet the room knows as `id`.
