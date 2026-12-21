@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
+use gridcraft_model::preserved::Preserved;
 use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
 use loro::event::{Diff, DiffEvent};
 use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, UndoItemMeta, UndoManager, ValueOrContainer};
@@ -1865,9 +1866,19 @@ fn read_sheet(
     (sheet, fragile, keys)
 }
 
+/// Whether `p` holds file content a room leaves out: all of it but the chart sheets, which the
+/// room keeps, and the `fileVersion` element naming the app that last wrote the file, which every
+/// save writes anew.
+fn kept_for_the_file(p: Option<&Arc<Preserved>>) -> bool {
+    p.is_some_and(|p| {
+        let elements = p.elements.iter().filter(|e| e.slot != "fileVersion").cloned().collect();
+        !Preserved { sheets: Vec::new(), elements, ..(**p).clone() }.is_empty()
+    })
+}
+
 fn left_out(wb: &Workbook) -> Vec<String> {
     let mut out = Vec::new();
-    if wb.preserved.is_some() || wb.sheets.iter().any(|s| s.preserved.is_some()) {
+    if kept_for_the_file(wb.preserved.as_ref()) || wb.sheets.iter().any(|s| kept_for_the_file(s.preserved.as_ref())) {
         out.push("parts of the file GridCraft doesn't edit, kept only for saving it again".to_string());
     }
     if wb.preserved_table_styles.is_some() {

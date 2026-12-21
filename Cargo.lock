@@ -3451,6 +3451,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gridcraft-headless"
+version = "0.20.0"
+dependencies = [
+ "gridcraft-engine",
+ "gridcraft-xlsx",
+ "serde_json",
+]
+
+[[package]]
 name = "gridcraft-math"
 version = "0.20.0"
 dependencies = [

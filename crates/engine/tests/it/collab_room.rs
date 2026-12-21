@@ -309,6 +309,21 @@ fn seeding_tells_the_person_what_co_editors_wont_get() {
 }
 
 #[test]
+fn a_kept_part_is_left_out_but_the_name_of_the_app_that_wrote_the_file_is_not() {
+    use gridcraft_engine::model::preserved::{Preserved, PreservedXml};
+    let kept = |slot: &str| {
+        let mut s = Session::new();
+        s.new_workbook();
+        let element = PreservedXml { slot: slot.into(), xml: "<x/>".into() };
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.preserved = Some(Arc::new(Preserved { elements: vec![element], ..Preserved::default() }));
+        s.collab_seed(Link::new()).unwrap()
+    };
+    assert_eq!(kept("fileVersion"), Vec::<String>::new());
+    assert_eq!(kept("externalReferences"), ["parts of the file GridCraft doesn\x27t edit, kept only for saving it again"]);
+}
+
+#[test]
 fn joining_replaces_an_untouched_blank_workbook_only() {
     let (a, _b) = pair();
     let room = || {
