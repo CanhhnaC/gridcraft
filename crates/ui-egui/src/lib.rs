@@ -256,11 +256,26 @@ pub(crate) type AgentRoots = std::sync::Arc<gridcraft_engine::file_access::Autom
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) type WorkbookSnapshot = Vec<(u64, std::sync::Arc<gridcraft_engine::model::Workbook>)>;
 
+/// Another person's active cell in a co-edited workbook, drawn in their colour with their name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerCursor {
+    /// The workbook's document uid.
+    pub doc: u64,
+    /// The sheet's index in that workbook.
+    pub sheet: usize,
+    pub cell: CellRef,
+    pub name: String,
+    /// Their colour in the room; the theme's accent when the room gave none.
+    pub color: Option<egui::Color32>,
+}
+
 pub struct SheetApp {
     pub session: Session,
     pub ui: UiState,
     /// The window chrome to draw (see [`Chrome`]).
     pub chrome: Chrome,
+    /// Where other people co-editing the open workbooks are, as the host last heard.
+    pub peer_cursors: Vec<PeerCursor>,
     /// Scroll position per (window id, sheet uid): each sheet keeps its own when sheets are
     /// inserted, deleted or moved.
     pub views: HashMap<(u64, u64), SheetView>,
