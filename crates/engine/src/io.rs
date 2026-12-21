@@ -422,7 +422,7 @@ fn read_plain(name: &str, bytes: &[u8], csv_as_text: bool) -> Result<(Workbook, 
     }
 }
 
-fn normalize_json_calculation_settings(name: &str, calc: &mut CalcSettings, warnings: &mut Vec<String>) {
+pub(crate) fn normalize_json_calculation_settings(name: &str, calc: &mut CalcSettings, warnings: &mut Vec<String>) {
     let iterations = calc.max_iterations;
     calc.set_max_iterations(iterations);
     if calc.max_iterations != iterations {

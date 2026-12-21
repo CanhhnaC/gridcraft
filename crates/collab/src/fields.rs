@@ -3,9 +3,9 @@
 //! until it is given a place:
 //!
 //! - *mapped*: a sheet's name and cells, the workbook's sheets and styles have containers of their own;
-//! - *rest*: synced as the field's JSON under its serde name, last writer wins (plan 4.3);
+//! - *rest*: synced as the field's JSON under its serde name, last writer wins;
 //! - *view*: this window's view (active sheet, selection, scroll, zoom, view mode, formulas shown),
-//!   never synced (plan 4.7);
+//!   never synced;
 //! - *runtime*: not serialized (identity, caches, parts kept only for the file the workbook came
 //!   from); a replica keeps its own, and a replica that joins starts without them.
 
@@ -83,7 +83,6 @@ fn same_arc<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     }
 }
 
-/// The rest fields of `new` that differ from `old`.
 #[allow(clippy::cognitive_complexity)] // One exhaustive field list, so a new `Sheet` field stops the build here.
 pub(crate) fn sheet_changes(old: &Sheet, new: &Sheet) -> Vec<&'static str> {
     let Sheet {
@@ -178,7 +177,6 @@ pub(crate) fn sheet_changes(old: &Sheet, new: &Sheet) -> Vec<&'static str> {
     out
 }
 
-/// The rest fields of `new` that differ from `old`.
 pub(crate) fn workbook_changes(old: &Workbook, new: &Workbook) -> Vec<&'static str> {
     let Workbook {
         sheets: _,
@@ -262,17 +260,14 @@ pub(crate) fn sheet_json(sheet: &Sheet, table: &StyleTable, styles: &mut Styles)
     out
 }
 
-/// A sheet as the model serializes it, without its cells.
 fn sheet_object(sheet: &Sheet) -> Fields {
     object(serde_json::to_value(Sheet { cells: CellStore::new(), ..sheet.clone() }))
 }
 
-/// The rest fields of a sheet as the model serializes them, style ids and all.
 fn sheet_fields(sheet: &Sheet) -> Fields {
     only(sheet_object(sheet), SHEET_REST)
 }
 
-/// A workbook as the model serializes it, without its sheets and styles.
 fn workbook_object(wb: &Workbook) -> Fields {
     object(serde_json::to_value(Workbook { sheets: Vec::new(), styles: StyleTable::default(), ..wb.clone() }))
 }
@@ -325,7 +320,6 @@ fn overlay<T: serde::de::DeserializeOwned>(base: Fields, keys: &[&str], crdt: &F
     serde_json::from_value(Json::Object(kept)).ok()
 }
 
-/// Turns the style keys of rows and columns back into ids of `table`, interning what it lacks.
 fn intern_line_styles(fields: &mut Fields, table: &mut StyleTable, mut style: impl FnMut(&str) -> Option<gridcraft_model::Style>) {
     for axis in ["cols", "rows"] {
         if let Some(Json::Object(lines)) = fields.get_mut(axis) {

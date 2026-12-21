@@ -140,7 +140,6 @@ pub fn can_redo(s: &Session) -> std::result::Result<(), String> {
     not_co_editing(s)?;
     if s.active().is_some_and(|d| !d.redo.is_empty()) { Ok(()) } else { Err("nothing to redo".into()) }
 }
-/// Undo and Redo would restore a snapshot, taking back other people's edits with this person's.
 fn not_co_editing(s: &Session) -> std::result::Result<(), String> {
     if s.active().is_some_and(|d| d.collab != crate::collab::Mode::Off) { Err(crate::collab::UNDO_OFF.into()) } else { Ok(()) }
 }

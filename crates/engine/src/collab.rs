@@ -1,4 +1,4 @@
-//! Real-time co-editing of an open workbook (plan 4.4). A document in a room keeps a
+//! Real-time co-editing of an open workbook. A document in a room keeps a
 //! [`gridcraft_collab::Replica`] beside its model. [`Session::collab_sync`] runs where nothing is
 //! half done: after each top-level command and after an undo group ends at the top level, and
 //! whenever the host has imported bytes. It first flushes what the model changed into the replica,
@@ -33,11 +33,9 @@ pub enum Mode {
     Read,
 }
 
-/// A document's place in a room.
 pub(crate) struct CoEdit {
     doc: u64,
     replica: Replica,
-    /// Why co-editing stopped (an update the replica could not take): nothing syncs any more.
     stopped: Option<String>,
 }
 
@@ -47,15 +45,13 @@ fn prepare(wb: &mut Workbook, macros: bool) {
     if macros {
         crate::macros::load(wb);
     }
-    let (iterations, change) = (wb.calc.max_iterations, wb.calc.max_change);
-    wb.calc.set_max_iterations(iterations);
-    wb.calc.set_max_change(change);
+    crate::io::normalize_json_calculation_settings("", &mut wb.calc, &mut Vec::new());
     wb.refresh_equations();
 }
 
 impl Session {
     /// Starts a room from the active workbook: writes all of it into `link`'s empty document. Only
-    /// one replica of a room seeds (D6). Returns what co-editors won't get.
+    /// one replica of a room seeds. Returns what co-editors won't get.
     pub fn collab_seed(&mut self, link: Link) -> Result<Vec<String>> {
         let d = self.doc_mut()?;
         if d.collab != Mode::Off {
@@ -272,13 +268,11 @@ fn recalc(calc: &mut gridcraft_calc::Calc, wb: &mut Workbook, applied: &Applied)
     }
 }
 
-/// Why a command can't run on a co-edited document now, if it can't.
 pub(crate) fn refusal(s: &Session, spec: &crate::CommandSpec) -> Option<&'static str> {
     let d = s.active()?;
     (d.collab == Mode::Read && spec.undoable).then_some(READ_ONLY)
 }
 
-/// Whether a commit making `edits` on `d` must be refused.
 pub(crate) fn refuses_edits(d: &DocState, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
     use gridcraft_formula::adjust::Edit;
     d.collab != Mode::Off && edits.iter().any(|(_, e)| matches!(e, Edit::Insert { .. } | Edit::Delete { .. }))

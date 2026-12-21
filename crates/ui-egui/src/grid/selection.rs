@@ -177,7 +177,6 @@ pub(crate) fn paint_selection(input: SelectionPaintInput<'_>) {
     paint_peer_cursors(p, geo, sh, app, t, (rows, cols));
 }
 
-/// Other people's active cells on this sheet, outlined in their colour with their name above.
 fn paint_peer_cursors(p: &Painter, geo: &Geo, sh: &Sheet, app: &SheetApp, t: &Tokens, (rows, cols): ((u32, u32), (u32, u32))) {
     let Some(d) = app.session.active() else { return };
     for peer in app.peer_cursors.iter().filter(|c| c.doc == d.uid && c.sheet == d.wb.active_sheet()) {
@@ -200,8 +199,6 @@ fn paint_peer_cursors(p: &Painter, geo: &Geo, sh: &Sheet, app: &SheetApp, t: &To
     }
 }
 
-/// Where a peer's name tag goes: on the cell's top edge, or under the cell when the pane would cut
-/// it off above (a cell in the top visible row).
 fn peer_tag_rect(cell: Rect, text: egui::Vec2, clip: Rect) -> Rect {
     let size = text + vec2(6.0, 2.0);
     let above = Rect::from_min_size(pos2(cell.left() - 1.0, cell.top() - size.y - 1.0), size);

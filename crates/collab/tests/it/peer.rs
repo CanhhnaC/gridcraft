@@ -49,8 +49,6 @@ impl Peer {
         self.sync("receive");
     }
 
-    /// Flushes, then applies what arrived. An apply must not write to the document: what it
-    /// takes in is never sent back out.
     pub fn sync(&mut self, at: &str) {
         self.replica.flush(&self.model).expect("flush");
         if !self.replica.pending() {
@@ -66,7 +64,6 @@ impl Peer {
         self.check(&format!("{at}: apply"));
     }
 
-    /// The main check: the model equals the model read fresh from the document.
     pub fn check(&self, at: &str) {
         let here = View::of(&self.model);
         let fresh = View::of(&self.replica.materialize());

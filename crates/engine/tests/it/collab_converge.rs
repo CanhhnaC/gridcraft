@@ -22,14 +22,17 @@ use serde_json::{Value as Json, json};
 
 use crate::collab_room::Peer;
 
-/// SplitMix64, and whether the formulas it writes may be volatile: their results, and those of
+/// SplitMix64. With `volatile` the formulas it writes may be volatile: their results, and those of
 /// every formula reading them, legitimately differ between sessions.
-struct Rng(u64, bool);
+struct Rng {
+    state: u64,
+    volatile: bool,
+}
 
 impl Rng {
     fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
@@ -64,7 +67,7 @@ fn input(rng: &mut Rng) -> String {
     match rng.below(12) {
         0..=3 => format!("{}", rng.below(500) as f64 / 4.0),
         4 | 5 => rng.pick(&["north", "south", "TRUE", "", "x y"]).to_string(),
-        6 if rng.1 => "=RAND()".to_string(),
+        6 if rng.volatile => "=RAND()".to_string(),
         6 => "=ROUND(2.5,0)".to_string(),
         7 => "=NOSUCH(1)".to_string(),
         8 => format!("=SUM(A1:{})", cell(rng)),
@@ -78,7 +81,6 @@ fn sheet(rng: &mut Rng, wb: &Workbook) -> Json {
     json!(rng.below(wb.sheets.len()))
 }
 
-/// One step's commands (a copy and its paste go together).
 fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
     let names = ["Plan", "Data", "plan", "Q1", "Sheet1"];
     match rng.below(100) {
@@ -130,7 +132,6 @@ fn run(peer: &mut Peer, id: &'static str, params: Json) {
     }
 }
 
-/// The results of every formula, by sheet name and cell.
 fn computed(wb: &Workbook) -> BTreeMap<(String, u32, u32), Value> {
     let mut out = BTreeMap::new();
     for sh in &wb.sheets {
@@ -158,7 +159,6 @@ fn content(deep: LoroValue) -> BTreeMap<String, LoroValue> {
         .collect()
 }
 
-/// Every session's formulas hold the same results, and the ones a full recalculation gives.
 fn same_results(peers: &[Peer]) {
     let values: Vec<_> = peers.iter().map(|p| computed(p.wb())).collect();
     for (i, v) in values.iter().enumerate().skip(1) {
@@ -177,7 +177,7 @@ fn same_results(peers: &[Peer]) {
 }
 
 fn converge(seed: u64, steps: usize) {
-    let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0xC0_11AB, seed.is_multiple_of(2));
+    let mut rng = Rng { state: seed.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0xC0_11AB, volatile: seed.is_multiple_of(2) };
     let sample = (seed % 4 == 3).then(|| ["sales", "budget", "grades"][(seed / 4 % 3) as usize]);
     let mut first = Peer::seed(sample);
     first.run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, "=A1+B1"]]})).unwrap();
@@ -250,7 +250,7 @@ fn converge(seed: u64, steps: usize) {
             panic!("sessions 0 and {i} differ at {d}");
         }
     }
-    if !rng.1 {
+    if !rng.volatile {
         same_results(&peers);
     }
     let deep: Vec<_> = peers.iter().map(|p| content(p.link.doc().get_deep_value())).collect();

@@ -7,7 +7,7 @@
 //! | --- | --- | --- |
 //! | `gridcraft:collab-schema` | | `schema`, the CRDT schema |
 //! | `gridcraft:collab-version` | | `bytes`, the document's version vector (empty before any) |
-//! | `gridcraft:collab-seed` | | starts the room from the open workbook (D6: one page per room) |
+//! | `gridcraft:collab-seed` | | starts the room from the open workbook (one page per room) |
 //! | `gridcraft:collab-load` | `bytes`, `title`? | a `joined` payload; the first opens the room's workbook |
 //! | `gridcraft:collab-import` | `bytes` | a remote update (opens the room's workbook the first time too) |
 //! | `gridcraft:collab-take` | | `bytes`, this page's changes not taken yet, or `null` |
@@ -17,7 +17,8 @@
 //!
 //! GridCraft dispatches `gridcraft:collab-local` when `take` would return something,
 //! `gridcraft:collab-presence-change` when this person moved, and `gridcraft:collab-stopped`
-//! (`detail.reason`) when co-editing stopped (an update it could not take). Seeding, opening and
+//! (`detail.reason`) when the room could not be started or opened, or co-editing stopped (an
+//! update it could not take, or another schema). Seeding, opening and
 //! applying run at GridCraft's next frame; the bytes calls read the document directly. Other
 //! people's active cells are drawn in their colour with their name.
 
@@ -35,10 +36,8 @@ use wasm_bindgen::closure::Closure;
 /// The largest update or snapshot taken from the page, refused before it is copied.
 const MAX_BYTES: usize = 512 << 20;
 
-/// The longest presence taken from the page.
 const MAX_PRESENCE_BYTES: usize = 4096;
 
-/// The name of a room's workbook when the page gives none.
 const ROOM_TITLE: &str = "Shared workbook";
 
 type Handler = fn(&mut State, &JsValue) -> Result<(), String>;
@@ -59,21 +58,15 @@ const LOCAL: &str = "gridcraft:collab-local";
 const PRESENCE_CHANGE: &str = "gridcraft:collab-presence-change";
 const STOPPED: &str = "gridcraft:collab-stopped";
 
-/// What the page asked for and what GridCraft last told it, shared by the event listeners and the
-/// frame.
 #[derive(Default)]
 struct State {
-    /// The room's document, from the first seed, load or import on.
     link: Option<Link>,
-    /// What the next frame opens.
     open: Option<Open>,
-    /// The session's document in the room, once open.
     doc: Option<u64>,
     read_only: bool,
     read_only_shown: Option<bool>,
     presence: Vec<u8>,
     peers: BTreeMap<u64, Peer>,
-    /// `gridcraft:collab-local` went out and nothing was taken since.
     told_local: bool,
     told_stopped: bool,
 }
@@ -253,7 +246,6 @@ fn read_only(s: &mut State, detail: &JsValue) -> Result<(), String> {
     Ok(())
 }
 
-/// A `#rrggbb` colour.
 fn colour(text: &str) -> Option<egui::Color32> {
     let hex = text.strip_prefix('#').filter(|h| h.len() == 6 && h.is_ascii())?;
     let channel = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();

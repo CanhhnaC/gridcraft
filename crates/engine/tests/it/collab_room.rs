@@ -14,7 +14,6 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// A session whose active workbook (a sample, or a new blank one) starts the room.
     pub fn seed(sample: Option<&str>) -> Peer {
         let mut s = Session::new();
         s.collab_verify = true;
@@ -34,7 +33,6 @@ impl Peer {
         peer
     }
 
-    /// A session that opens the room's workbook from a snapshot.
     pub fn join(snapshot: &[u8]) -> Peer {
         let mut s = Session::new();
         s.collab_verify = true;
@@ -61,7 +59,6 @@ impl Peer {
         self.link.take_local()
     }
 
-    /// Imports `bytes` and syncs; the apply must write nothing to the document.
     pub fn receive(&mut self, bytes: &[u8]) {
         self.s.collab_sync();
         let own = self.own_ops();
@@ -89,7 +86,6 @@ impl Peer {
     }
 }
 
-/// Sends every update each peer has to every other peer.
 pub fn exchange(peers: &mut [Peer]) {
     let updates: Vec<(usize, Vec<u8>)> = peers.iter().enumerate().filter_map(|(i, p)| p.take().map(|b| (i, b))).collect();
     for (from, bytes) in &updates {
@@ -120,8 +116,6 @@ fn an_edit_and_its_formula_reach_the_other_session() {
     assert_eq!(a.value(0, "A2"), Value::Number(14.0), "a remote edit recalculates what depends on it");
 }
 
-/// The check every other test leans on finds a model that left its document: here a cell written
-/// into the document behind the model's back.
 #[test]
 fn the_main_check_catches_a_model_that_left_its_document() {
     let (mut a, _b) = pair();
@@ -143,8 +137,6 @@ fn a_remote_change_makes_no_undo_step() {
     assert!(d.undo.is_empty() && d.redo.is_empty());
 }
 
-/// A edits X, B edits Y, both deliver, A undoes. A snapshot undo would put back the workbook from
-/// before A's edit, which has no Y: Undo is refused while co-editing, so Y stays everywhere.
 #[test]
 fn undo_cannot_take_back_another_persons_edit() {
     let (a, b) = pair();

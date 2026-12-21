@@ -1,10 +1,10 @@
-//! What co-editing costs on a large workbook (plan R1 and R11, thresholds D12), release build:
+//! What co-editing costs on a large workbook, release build:
 //! `cargo run --release -p gridcraft-collab --example bench -- [tall|square|wide] [--reps N]`.
 //!
 //! - `tall` is 10,000 rows by 100 columns, `square` 1,000 by 1,000, `wide` 64 by 16,384 (one
 //!   64-row band of the model holds the whole sheet). Each is about a million cells, numbers and
 //!   text, with custom heights on a third of the rows.
-//! - Seeding writes the workbook into an empty document (the one import of a room, D6); joining
+//! - Seeding writes the workbook into an empty document (the one import of a room); joining
 //!   imports a snapshot and reads the model from it.
 //! - A keystroke is one cell set in a copy of the model and a flush. The seeder's document is all
 //!   in memory; the joiner's blocks are decoded by Loro on first touch, by an import or a flush,

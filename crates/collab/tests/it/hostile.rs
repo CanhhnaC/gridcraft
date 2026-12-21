@@ -1,6 +1,6 @@
 //! What another replica sends is untrusted: bytes that aren't an update, and updates that put
 //! anything at all where the schema expects a sheet, a field or a cell, never panic a replica, and
-//! its model stays equal to what its document reads as (plan 7.6).
+//! its model stays equal to what its document reads as.
 
 use std::sync::Arc;
 
@@ -19,7 +19,6 @@ fn victim() -> Peer {
     Peer::seed(wb)
 }
 
-/// A replica of `peer`'s document that writes with `f` and returns what it wrote.
 fn attack(peer: &Peer, f: impl FnOnce(&LoroDoc, &str)) -> Vec<u8> {
     let doc = LoroDoc::new();
     doc.import(&peer.snapshot()).unwrap();

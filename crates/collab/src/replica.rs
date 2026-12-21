@@ -30,7 +30,7 @@ pub enum Error {
     Loro(String),
     /// Loro panicked on an update: the document can no longer be used.
     Panic,
-    /// The room's document has another schema (D11).
+    /// The room's document has another schema.
     Schema(i64),
     /// Seeding needs an empty document.
     NotEmpty,
@@ -136,7 +136,6 @@ impl Link {
     }
 }
 
-/// What imports changed since the last apply, collected as Loro reports it.
 #[derive(Default)]
 struct Inbox {
     reload: bool,
@@ -230,7 +229,7 @@ impl Replica {
     }
 
     /// Starts a room from `wb`: writes all of it to the empty document. Only one replica of a room
-    /// ever seeds (D6); a second seed of the same file would give every sheet and cell twice.
+    /// ever seeds; a second seed of the same file would give every sheet and cell twice.
     /// Returns what co-editors will not get, for the person to be told.
     pub fn seed(link: Link, wb: Arc<Workbook>) -> Result<(Replica, Vec<String>), Error> {
         if !link.doc.oplog_vv().is_empty() {
@@ -246,8 +245,8 @@ impl Replica {
 
     /// Joins a room: reads the model from what the document holds (nothing yet, for a room whose
     /// first update hasn't arrived: then a placeholder sheet, written only once it is edited or
-    /// another sheet is added beside it). `finish`
-    /// prepares the model as the engine prepares a workbook read from a file.
+    /// another sheet is added beside it). `finish` prepares the model as the engine prepares a
+    /// workbook read from a file.
     pub fn join(link: Link, finish: impl FnOnce(&mut Workbook)) -> Result<(Replica, Arc<Workbook>), Error> {
         if let Some(s) = room_schema(&link.doc)
             && s != i64::from(SCHEMA)
@@ -624,7 +623,6 @@ fn longest_common(a: &[u64], b: &[u64]) -> HashSet<u64> {
     out
 }
 
-/// Writes the JSON of `keys` from `json` into `map`, deleting a key serde left out.
 fn put(map: &LoroMap, keys: &[&str], json: &Fields) -> Result<(), Error> {
     for key in keys {
         match json.get(*key) {
@@ -643,7 +641,6 @@ fn map_string(map: &LoroMap, key: &str) -> Option<String> {
     }
 }
 
-/// The JSON fields a map holds; an entry that isn't JSON text is left out.
 fn read_fields(map: &LoroMap) -> Fields {
     let mut out = Fields::new();
     map.for_each(|key, value| {
@@ -677,7 +674,6 @@ fn list_ids(list: &LoroMovableList) -> Vec<String> {
         .collect()
 }
 
-/// The sheet ids in tab order, each once.
 fn sheet_ids(doc: &LoroDoc) -> Vec<String> {
     let mut seen = HashSet::new();
     list_ids(&doc.get_movable_list(schema::SHEETS)).into_iter().filter(|id| !id.is_empty() && seen.insert(id.clone())).collect()
@@ -726,8 +722,6 @@ fn cell_from(text: &str, table: &mut StyleTable, interned: &mut HashMap<String, 
     (!cell.is_blank()).then_some(cell)
 }
 
-/// `base` with the document's rest fields and cells for sheet `id` (its name and the rest of `base`
-/// kept).
 fn read_sheet(doc: &LoroDoc, id: &str, base: &Sheet, table: &mut StyleTable, cache: &mut Styles) -> Sheet {
     let styles_map = doc.get_map(schema::STYLES);
     let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
@@ -747,8 +741,6 @@ fn read_sheet(doc: &LoroDoc, id: &str, base: &Sheet, table: &mut StyleTable, cac
     sheet
 }
 
-/// The parts of `wb` that co-editors won't get: what GridCraft keeps only to write back the file
-/// it came from.
 fn left_out(wb: &Workbook) -> Vec<String> {
     let mut out = Vec::new();
     if wb.preserved.is_some() || wb.sheets.iter().any(|s| s.preserved.is_some()) {

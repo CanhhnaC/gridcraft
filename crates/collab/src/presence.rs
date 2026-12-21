@@ -1,12 +1,11 @@
 //! Presence bytes: where a person is in the workbook, as other replicas of the room can find it.
 //! The server relays them unread (`spec/protocol.md` 4.3). Schema 1 names the sheet by its room
-//! id and the cell by its A1 address, which is stable while rows and columns keep their indices
-//! (option B); a later schema that adds row and column ids names those instead.
+//! id and the cell by its A1 address, which is stable while rows and columns keep their indices;
+//! a later schema that adds row and column ids names those instead.
 
 use gridcraft_core::CellRef;
 use serde::{Deserialize, Serialize};
 
-/// Presence bytes longer than this are not read.
 const MAX_BYTES: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

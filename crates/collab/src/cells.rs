@@ -14,7 +14,7 @@
 //! Any other cell (an error or array constant, a legacy or dynamic array formula, a Python cell) is
 //! a JSON object, [`Wire`], which starts with `{`.
 //!
-//! A formula's result is never stored: every replica calculates its own (plan 4.7), so a
+//! A formula's result is never stored: every replica calculates its own, so a
 //! recalculation writes nothing and volatile functions don't bounce between replicas.
 
 use std::sync::Arc;
@@ -39,7 +39,6 @@ struct Wire {
     p: Option<PyCode>,
 }
 
-/// A cell read from the document, its style still named by key.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Decoded {
     pub value: Value,

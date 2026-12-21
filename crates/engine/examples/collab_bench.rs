@@ -1,4 +1,4 @@
-//! What co-editing adds to a keystroke in the engine (plan R1, threshold D12), release build:
+//! What co-editing adds to a keystroke in the engine, release build:
 //! `cargo run --release -p gridcraft-engine --example collab_bench -- [tall|square|wide] [plain|seeder|joiner] [--reps N]`.
 //!
 //! A keystroke is `Session::execute("cell.set")` on a random cell of a 1M-cell workbook (the

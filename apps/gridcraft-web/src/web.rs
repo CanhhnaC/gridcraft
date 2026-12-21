@@ -102,7 +102,6 @@ pub fn start() {
                         bridge.post_ready();
                     }
                     crate::api::install(&mut app, cc.egui_ctx.clone());
-                    // A hosting page can co-edit the workbook in a collab room (`collab`).
                     let room = room_canvas.as_ref().map(|canvas| crate::collab::Room::listen(canvas, &cc.egui_ctx));
                     Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs, room }))
                 }),
@@ -163,7 +162,6 @@ impl eframe::App for WebShell {
             });
         }
         self.app.logic(ctx);
-        // After the app's logic: a workbook the host opened, or the blank one, is there to seed.
         if let Some(room) = &self.room {
             room.frame(&mut self.app);
         }

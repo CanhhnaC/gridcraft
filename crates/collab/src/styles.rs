@@ -20,7 +20,6 @@ pub(crate) fn json(style: &Style) -> String {
     serde_json::to_string(style).unwrap_or_default()
 }
 
-/// A style as the document names it.
 #[derive(Clone)]
 pub(crate) struct Named {
     pub key: String,
@@ -61,13 +60,10 @@ impl Styles {
         Some(named)
     }
 
-    /// The styles named since the last call, for the writer to put in the document.
     pub fn take_new(&mut self) -> Vec<Named> {
         std::mem::take(&mut self.fresh)
     }
 
-    /// The style a key names, read from `json` the first time (the `styles` map's entry, or `None`
-    /// when the document has no such style).
     pub fn style(&mut self, key: &str, json: impl FnOnce() -> Option<String>) -> Option<Style> {
         if let Some(s) = self.by_key.get(key) {
             return Some(s.clone());

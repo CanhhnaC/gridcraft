@@ -14,13 +14,13 @@
 //! | `blocks:<id>` | map | the numbers of the cell blocks the sheet has written |
 //! | `cells:<id>:<block>` | map | `<row>,<col>` → the cell ([`crate::cells`]) for rows `block * 100` to `block * 100 + 99` |
 //!
-//! Rows and columns follow option B of the plan: an original row or column keeps its index as its
-//! id, so `<row>,<col>` keys stay valid when later schemas add inserted rows (with ids of their
-//! own) and deleted ones beside them.
+//! An original row or column keeps its index as its id, so `<row>,<col>` keys stay valid when
+//! later schemas add inserted rows (with ids of their own) and deleted ones beside them.
 
 use gridcraft_core::CellRef;
 
-/// The CRDT schema version (D11). A room written with another number opens read-only.
+/// The CRDT schema version. A room written with another number is not opened; one that changes
+/// to another number while open stops syncing and turns read-only.
 pub const SCHEMA: u32 = 1;
 
 pub(crate) const META: &str = "meta";
@@ -32,7 +32,7 @@ pub(crate) const SHEETS: &str = "sheets";
 pub(crate) const NAME_KEY: &str = "name";
 
 /// Rows per cell block. Loro decodes a container whole on first touch, so one block per 100 rows
-/// keeps the first edit after a load cheap (S0).
+/// keeps the first edit after a load cheap.
 pub(crate) const BLOCK_ROWS: u32 = 100;
 
 pub(crate) fn sheet_root(id: &str) -> String {
@@ -55,14 +55,12 @@ pub(crate) fn cell_key(at: CellRef) -> String {
     format!("{},{}", at.row, at.col)
 }
 
-/// The cell a key names, when it is one and inside the grid.
 pub(crate) fn parse_cell_key(key: &str) -> Option<CellRef> {
     let (row, col) = key.split_once(',')?;
     let at = CellRef::new(row.parse().ok()?, col.parse().ok()?);
     at.is_valid().then_some(at)
 }
 
-/// A root container this schema uses.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Root<'a> {
     Meta,

@@ -680,7 +680,6 @@ pub struct Session {
     /// Measures cell text for AutoFit Column Width. Without it (CLI, MCP) AutoFit uses
     /// [`cmd::format::approx_text_width`].
     pub text_width: Option<TextWidth>,
-    /// The co-edited documents and their replicas ([`collab`]).
     collab: Vec<collab::CoEdit>,
     /// How many `execute` calls are running, counted around the whole call (`depth` is not), so
     /// co-editing syncs only between top-level commands.
