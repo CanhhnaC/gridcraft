@@ -20,7 +20,8 @@
 //! (`detail.reason`) when the room could not be started or opened, or co-editing stopped (an
 //! update it could not take, or another schema). Seeding, opening and
 //! applying run at GridCraft's next frame; the bytes calls read the document directly. Other
-//! people's active cells are drawn in their colour with their name.
+//! people's active cells are drawn in their colour with their name. A cell being edited moves
+//! with the rows and columns others insert or delete before it, as the selection does.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -154,6 +155,8 @@ impl State {
             self.read_only_shown = Some(self.read_only);
         }
         session.collab_sync();
+        app.follow_open_draft();
+        let session = &mut app.session;
         if let Some(why) = session.collab_stopped(doc)
             && !self.told_stopped
         {

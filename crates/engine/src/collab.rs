@@ -7,7 +7,9 @@
 //!
 //! Rows and columns inserted or deleted travel as what they are: each command logs the line edits
 //! it made ([`DocState::line_edits`]) and the flush writes them, and another replica's arrive as
-//! edits the engine makes itself ([`crate::cmd::sheet::apply_line_edits`]).
+//! edits the engine makes itself ([`crate::cmd::sheet::apply_line_edits`]). This session's
+//! selections follow them ([`Selection::follow`]); while a cell is being edited they are also kept
+//! for the host to move its draft with ([`Session::collab_take_moved`]).
 //!
 //! Commands that sort or move cells by position log the sheet ([`DocState::moved_cells`]), and the
 //! flush says so. What the replica finds after an apply about changes made at once (another
@@ -24,10 +26,12 @@
 use std::sync::Arc;
 
 use gridcraft_collab::{Applied, Replica};
+use gridcraft_formula::adjust::Edit;
 use gridcraft_model::Workbook;
 
 use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session, Trust, UiRequest};
 
+pub use crate::selection::follow_cell;
 pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Notice, PLAIN_ORIGIN, Presence, SCHEMA, View, loro};
 
 pub const READ_ONLY: &str = "You can view this workbook but not edit it in this room.";
@@ -48,6 +52,19 @@ pub fn notice_text(n: Notice) -> &'static str {
         Notice::RangesMayBeOff => RANGES_MAY_BE_OFF,
         Notice::CellsMoved => CELLS_MOVED,
     }
+}
+
+/// Rows and columns another co-editor inserted or deleted on one sheet, which arrived while a
+/// cell was being edited ([`Session::collab_take_moved`]): a draft on that sheet moves with its
+/// cell ([`follow_cell`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    /// The workbook (`DocState::uid`).
+    pub doc: u64,
+    /// The sheet's identity (`model::SheetUid`) and its index once the edits are made.
+    pub sheet: u64,
+    pub index: usize,
+    pub edits: Vec<Edit>,
 }
 
 /// How a document takes part in a room.
@@ -219,10 +236,12 @@ impl Session {
         let replica = &mut c.replica;
         let mut redecoded = 0;
         let mut notices = Vec::new();
+        let mut moved = Vec::new();
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replica.apply(&before, crate::cmd::sheet::apply_line_edits, |wb, applied| {
                 redecoded = applied.redecoded;
                 notices.extend(applied.notices.iter().copied());
+                moved.clone_from(&applied.edits);
                 prepare(wb, applied.macros);
                 recalc(calc, wb, applied);
             })
@@ -231,7 +250,7 @@ impl Session {
             Ok(Ok(Some(wb))) => {
                 self.collab_redecoded += redecoded;
                 self.ui_requests.extend(notices.into_iter().map(|n| UiRequest::Message(notice_text(n).to_string())));
-                self.take_applied(di, &before, wb);
+                self.take_applied(di, &before, wb, &moved);
                 self.verify(ci, di, "apply");
             }
             Ok(Ok(None)) => {}
@@ -254,8 +273,8 @@ impl Session {
     }
 
     /// Makes `wb`, the model with a remote change applied, the document's: no undo step, and the
-    /// selections follow their sheets.
-    fn take_applied(&mut self, di: usize, before: &Arc<Workbook>, wb: Arc<Workbook>) {
+    /// selections follow their sheets and the rows and columns `moved` inserted and deleted.
+    fn take_applied(&mut self, di: usize, before: &Arc<Workbook>, wb: Arc<Workbook>, moved: &[(usize, Vec<Edit>)]) {
         let active_doc = self.active == di;
         let d = &mut self.docs[di];
         let active_uid = before.sheets.get(before.active_sheet()).map(|s| s.uid.get());
@@ -268,6 +287,22 @@ impl Session {
         let kept_active = active_uid.is_some_and(|u| wb.sheets.get(wb.active_sheet()).is_some_and(|s| s.uid.get() == u));
         d.wb = wb;
         d.revision += 1;
+        for (i, edits) in moved {
+            if let Some(sel) = d.sheet_selections.get_mut(*i) {
+                sel.follow(edits);
+            }
+            if kept_active && *i == d.wb.active_sheet() {
+                d.selection.follow(edits);
+                if let Some(sh) = d.wb.sheet(*i) {
+                    d.selection.expand_merges(sh);
+                }
+            }
+            if self.mode != EditMode::Ready
+                && let Some(sh) = d.wb.sheet(*i)
+            {
+                self.collab_moved.push(Moved { doc: d.uid, sheet: sh.uid.get(), index: *i, edits: edits.clone() });
+            }
+        }
         if !kept_active {
             let mut sel = Selection::default();
             if let Some(sh) = d.wb.active() {
@@ -311,8 +346,10 @@ impl Session {
             let before = d.wb.clone();
             let calc = &mut d.calc;
             let replica = &mut c.replica;
+            let mut moved = Vec::new();
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 replica.undo(&before, redo, crate::cmd::sheet::apply_line_edits, |wb, applied| {
+                    moved.clone_from(&applied.edits);
                     prepare(wb, applied.macros);
                     recalc(calc, wb, applied);
                 })
@@ -320,7 +357,7 @@ impl Session {
             match done {
                 Ok(Ok(Some((wb, step)))) => {
                     label = Some(step);
-                    self.take_applied(di, &before, wb);
+                    self.take_applied(di, &before, wb, &moved);
                     self.verify(ci, di, if redo { "redo" } else { "undo" });
                 }
                 Ok(Ok(None)) => break,
@@ -347,6 +384,12 @@ impl Session {
             (None, Some(why)) => Err(EngineError::Other(format!("Co-editing stopped: {why}"))),
             (None, None) => Err(EngineError::Other(if redo { "nothing to redo" } else { "nothing to undo" }.into())),
         })
+    }
+
+    /// The rows and columns other co-editors inserted or deleted while a cell was being edited
+    /// (the session's mode not Ready), since the last call: the host moves its draft with them.
+    pub fn collab_take_moved(&mut self) -> Vec<Moved> {
+        std::mem::take(&mut self.collab_moved)
     }
 
     /// The main check: the document's model equals a model read fresh from its replica's

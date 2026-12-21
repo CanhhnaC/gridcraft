@@ -703,6 +703,9 @@ pub struct Session {
     /// Cells an apply read again from the document because the engine's own edit for another
     /// replica's lines left them other than the document reads (`Applied::redecoded`), in all.
     pub collab_redecoded: usize,
+    /// Rows and columns other co-editors inserted or deleted while a cell was being edited, for
+    /// the host to move the draft with ([`Session::collab_take_moved`]).
+    collab_moved: Vec<collab::Moved>,
 }
 
 /// The region a tag names (`pt-BR`, case and `_` insensitive); an error listing the valid tags

@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY};
-use gridcraft_engine::core::{CellRef, Value};
+use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{Session, UiRequest};
 use serde_json::{Value as Json, json};
@@ -94,9 +94,17 @@ impl Peer {
         self.link.doc().oplog_vv().get(&self.link.peer()).copied().unwrap_or(0)
     }
 
+    /// The main check, and that every selection the session keeps is one: an area on the grid
+    /// holding the active cell.
     pub fn check(&self, at: &str) {
         let v = &self.s.collab_violations;
         assert!(v.is_empty(), "{at}: the main check failed: {v:?}");
+        for d in self.s.documents() {
+            for sel in std::iter::once(&d.selection).chain(&d.sheet_selections) {
+                let fits = |r: &RangeRef| r.start.row <= r.end.row && r.start.col <= r.end.col && r.end.row < MAX_ROWS && r.end.col < MAX_COLS;
+                assert!(sel.ranges.iter().all(fits) && sel.current().contains(sel.active), "{at}: selection {sel:?}");
+            }
+        }
     }
 
     pub fn wb(&self) -> &Workbook {
