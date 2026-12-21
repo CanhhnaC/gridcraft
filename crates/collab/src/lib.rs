@@ -7,7 +7,9 @@
 pub use loro;
 
 mod axis;
+mod blocks;
 mod cells;
+mod conflict;
 mod fields;
 mod formula;
 mod presence;
@@ -16,7 +18,8 @@ pub mod schema;
 mod styles;
 mod view;
 
+pub use conflict::Notice;
 pub use presence::Presence;
-pub use replica::{AXIS_ORIGIN, Applied, Error, LOCAL_ORIGIN, Link, Replica};
+pub use replica::{AXIS_ORIGIN, Applied, Error, LOCAL_ORIGIN, Link, REPAIR_ORIGIN, Replica};
 pub use schema::SCHEMA;
 pub use view::View;

@@ -114,8 +114,9 @@ struct OpenGroup {
     /// Where the recording was when the group began (`None` when nothing was recording): a
     /// rollback takes back the steps recorded since, as it takes back their edits.
     recorded: Option<(u64, u64)>,
-    /// How many line edits the document had logged for co-editing when the group began.
-    line_edits: usize,
+    /// How many line edits and cell moves the document had logged for co-editing when the group
+    /// began.
+    line_edits: (usize, usize),
 }
 
 /// Where the last [`Session::group_end`] or [`Session::group_rollback`] left its document: the
@@ -243,6 +244,9 @@ pub struct DocState {
     /// uid, the edit), which it writes as what they are. Whatever puts back an earlier workbook
     /// cuts this back to where it was then.
     pub line_edits: Vec<(u64, gridcraft_formula::adjust::Edit)>,
+    /// While co-edited: the sheets (by uid) whose cells a command sorted or moved by position
+    /// since the last flush, which says so for whoever typed there at the same time.
+    pub moved_cells: Vec<u64>,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -417,6 +421,7 @@ impl DocState {
             distinct_disclosed: vec![],
             collab: collab::Mode::Off,
             line_edits: vec![],
+            moved_cells: vec![],
         }
     }
     /// Report whether the current workbook differs from the last saved snapshot.
@@ -1038,6 +1043,9 @@ impl Session {
             .then_some((self.prefs.default_zoom, self.default_zoom_writes));
         let mut before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
         let line_edits_before = self.active().map_or(0, |d| d.line_edits.len());
+        let moves_cells =
+            matches!(id, "data.sort" | "data.sortAscending" | "data.sortDescending" | "home.insertCells" | "home.deleteCells" | "range.move")
+                || (matches!(id, "edit.paste" | "edit.pasteSpecial") && self.clipboard.as_ref().is_some_and(|c| c.cut));
         // A dry run inside this command that a panic cuts short leaves journaling paused and its
         // touch log open; the panic branch puts both back.
         let paused_before = self.journal_paused;
@@ -1161,6 +1169,15 @@ impl Session {
             }
         };
         self.record_and_journal(id, &params, &result, (journals, records_script), (place, requests_before), before.as_ref());
+        if moves_cells
+            && result.is_ok()
+            && let Some((uid, wb, _)) = &before
+            && let Some(d) = self.docs.iter_mut().find(|d| d.uid == *uid && d.collab == collab::Mode::Edit)
+            && !Arc::ptr_eq(&d.wb, wb)
+            && let Some(sheet) = d.wb.active()
+        {
+            d.moved_cells.push(sheet.uid.get());
+        }
         // Recently Used follows every journaled command that succeeded, at any depth: the steps a
         // script or another command runs enter formulas as well.
         if spec.journal && result.is_ok() && self.journal_paused == 0 {
@@ -1291,7 +1308,7 @@ impl Session {
             selection: d.selection.clone(),
             redo: d.redo.clone(),
             recorded: self.recorder.as_ref().map(record::Recorder::mark),
-            line_edits: d.line_edits.len(),
+            line_edits: (d.line_edits.len(), d.moved_cells.len()),
         };
         let token = GroupToken { id: g.id, doc: g.doc };
         self.next_group = self.next_group.saturating_add(1);
@@ -1390,7 +1407,8 @@ impl Session {
         if restored {
             d.wb = g.wb;
         }
-        d.line_edits.truncate(g.line_edits);
+        d.line_edits.truncate(g.line_edits.0);
+        d.moved_cells.truncate(g.line_edits.1);
         d.selection = g.selection;
         d.undo.truncate(g.start);
         d.redo = g.redo;

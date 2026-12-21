@@ -4,7 +4,9 @@
 //!
 //! - *mapped*: a sheet's name, cells and row and column formats, the workbook's sheets and styles
 //!   have containers of their own;
-//! - *rest*: synced as the field's JSON under its serde name, last writer wins;
+//! - *rest*: synced as the field's JSON under its serde name, last writer wins; the object lists,
+//!   the fields kept by cell and the defined names are kept one entry each instead
+//!   ([`crate::blocks`]), and read back into the same JSON;
 //! - *view*: this window's view (active sheet, selection, scroll, zoom, view mode, formulas shown),
 //!   never synced;
 //! - *runtime*: not serialized (identity, caches, parts kept only for the file the workbook came
@@ -51,6 +53,21 @@ pub(crate) const SHEET_REST: &[&str] = &[
     "edit_ranges",
     "print",
 ];
+
+/// Rest fields of a sheet kept one list entry each ([`crate::blocks`]).
+pub(crate) const SHEET_LISTS: &[&str] =
+    &["cond_formats", "validations", "tables", "charts", "images", "shapes", "sparklines", "slicers", "controls", "pivots", "edit_ranges"];
+
+/// Rest fields of a sheet kept one entry per cell, under the cell's lines ([`crate::blocks`]).
+pub(crate) const SHEET_ATTACHED: &[&str] = &["cell_pictures", "comments", "hyperlinks"];
+
+/// The workbook's rest field kept one defined name each ([`crate::blocks`]).
+pub(crate) const NAMES_FIELD: &str = "names";
+
+/// Whether a sheet's rest field is kept whole, as one JSON text in the sheet's map.
+pub(crate) fn kept_whole(key: &str) -> bool {
+    !SHEET_LISTS.contains(&key) && !SHEET_ATTACHED.contains(&key)
+}
 
 pub(crate) const WORKBOOK_REST: &[&str] = &[
     "names",

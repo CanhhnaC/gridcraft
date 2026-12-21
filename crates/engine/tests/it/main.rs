@@ -9,6 +9,7 @@ mod chart_line_stacked100;
 mod chart_scatter_series_x;
 mod chart_workbook_names;
 mod collab_converge;
+mod collab_objects;
 mod collab_room;
 mod collab_structure;
 mod command_sequence_fuzz;

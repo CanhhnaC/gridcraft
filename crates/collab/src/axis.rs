@@ -17,7 +17,7 @@
 //! of the sheet, so a deleted line leaves a fresh one at the bottom as a spreadsheet does.
 //!
 //! What two edits made at once give, once both replicas have both (R7; each rule has a test in the
-//! engine's `collab_structure` tests):
+//! engine's `collab_structure` tests; objects, comments and names: see [`crate::blocks`]):
 //!
 //! | At once | Result |
 //! | --- | --- |
@@ -29,7 +29,8 @@
 //! | a reference to a line another deletes | `#REF!`, or a range end that moves in |
 //! | rows and columns | independent: both apply |
 //! | a row height or column width set on a moved line | it stays with its line |
-//! | a merge, rule, table or object written while lines move | kept where it was written: these fields are positional, last writer wins |
+//! | a merge, rule, table or object written while lines move | kept where it was written: these fields are positional; every replica that sees both is told |
+//! | a comment, link or cell picture on a moved line | it follows its line, or goes with a deleted one |
 //! | a line edit on a sheet another deletes | the sheet goes, with the edit |
 //!
 //! A formula range whose end line was deleted keeps naming that line in the document. The engine

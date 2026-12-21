@@ -1,7 +1,8 @@
 //! Three sessions co-edit one workbook (a new one, or on every fourth seed a sample with tables,
 //! charts and names) with the engine's own commands (cell entry and formulas,
 //! clearing, copy and paste, fills, formats, merges, sorts, sheets added, renamed, moved, copied
-//! and deleted, rows and columns inserted and deleted anywhere, undo groups ended and rolled back,
+//! and deleted, rows and columns inserted and deleted anywhere, charts, shapes, tables, rules,
+//! validations, names, comments and links added, moved and deleted, undo groups ended and rolled back,
 //! refused Undo, a command that panics, one that panics after inserting rows) while updates
 //! arrive late, out of order and twice. The main check runs after every
 //! flush and apply; once everything has arrived, every model and every document is equal. On odd
@@ -95,10 +96,60 @@ fn sheet(rng: &mut Rng, wb: &Workbook) -> Json {
     json!(rng.below(wb.sheets.len()))
 }
 
+/// A command on the active sheet's charts, pictures, shapes, tables, rules, validations, names,
+/// comments or links.
+fn objects(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
+    let active = wb.active();
+    let shape = active.and_then(|s| s.shapes.get(rng.below(s.shapes.len().max(1)))).map(|o| o.id);
+    let chart = active.and_then(|s| s.charts.get(rng.below(s.charts.len().max(1)))).map(|o| o.id);
+    let scope = match rng.below(3) {
+        0 => active.map_or("Workbook".to_string(), |s| s.name.clone()),
+        _ => "Workbook".to_string(),
+    };
+    match rng.below(14) {
+        0 => vec![("insert.chart", json!({"range": range(rng), "at": cell(rng), "type": rng.pick(&["column", "line"])}))],
+        1 => vec![("insert.shape", json!({"kind": "rectangle", "at": cell(rng), "width": 72, "height": 24, "text": rng.pick(&["a", "b"])}))],
+        2 => vec![("insert.table", json!({"range": range(rng), "header": true}))],
+        3 => vec![(
+            "home.conditionalFormat",
+            json!({"range": range(rng), "rule": {"type": "cellIs", "operator": "greater", "value": format!("{}", rng.below(9)), "preset": "lightRedFill"}}),
+        )],
+        4 => vec![("data.validation", json!({"range": range(rng), "type": "whole", "operator": "greater", "formula1": format!("{}", rng.below(9))}))],
+        5 => vec![("data.validation", json!({"range": range(rng), "clear": true}))],
+        6 => vec![(
+            "formulas.defineName",
+            json!({"name": rng.pick(&["Rate", "Top", "rate"]), "refersTo": format!("=Sheet1!$A$1+{}", rng.below(9)), "scope": scope}),
+        )],
+        7 => match wb.names.get(rng.below(wb.names.len().max(1))) {
+            Some(n) => {
+                let scope = n.scope.and_then(|i| wb.sheets.get(i)).map_or("Workbook".to_string(), |s| s.name.clone());
+                vec![("formulas.deleteName", json!({"name": n.name, "scope": scope}))]
+            }
+            None => vec![("formulas.deleteName", json!({"name": "Rate"}))],
+        },
+        8 => vec![("review.newComment", json!({"cell": cell(rng), "text": rng.pick(&["check", "ok"]), "author": "Ann"}))],
+        9 => vec![("review.deleteComment", json!({"cell": cell(rng)}))],
+        10 => vec![("insert.link", json!({"cell": cell(rng), "target": rng.pick(&["https://example.org/a", "Sheet1!B9"])}))],
+        11 => match shape {
+            Some(id) => vec![("object.move", json!({"kind": "shape", "id": id, "at": cell(rng)}))],
+            None => vec![("arrange.bringForward", json!({"kind": "shape", "id": 1, "toFront": true}))],
+        },
+        12 => match shape {
+            Some(id) => vec![("arrange.bringForward", json!({"kind": "shape", "id": id, "toFront": true}))],
+            None => vec![("chart.delete", json!({}))],
+        },
+        _ => match chart {
+            Some(id) => vec![("object.delete", json!({"kind": "chart", "id": id}))],
+            None => vec![("object.delete", json!({"kind": "shape", "id": shape.unwrap_or(0)}))],
+        },
+    }
+}
+
 fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
     let names = ["Plan", "Data", "plan", "Q1", "Sheet1"];
     match rng.below(100) {
-        0..=29 => vec![("cell.set", json!({"cell": cell(rng), "input": input(rng)}))],
+        0..=21 => vec![("cell.set", json!({"cell": cell(rng), "input": input(rng)}))],
+        22..=29 => objects(rng, wb),
         30..=34 => vec![("range.setValues", json!({"range": cell(rng), "values": [[input(rng), input(rng)], [input(rng), 7]]}))],
         35..=38 => vec![("edit.clearContents", json!({"range": range(rng)}))],
         39 | 40 => vec![("edit.clearAll", json!({"range": range(rng)}))],

@@ -97,6 +97,22 @@ pub fn exchange(peers: &mut [Peer]) {
     }
 }
 
+/// Exchanges until no session has anything left to send, each syncing first, as a room does
+/// between edits.
+pub fn settle(peers: &mut [Peer]) {
+    for _ in 0..8 {
+        for p in peers.iter_mut() {
+            p.s.collab_sync();
+            p.check("sync");
+        }
+        if !peers.iter().any(|p| p.link.has_local()) {
+            return;
+        }
+        exchange(peers);
+    }
+    panic!("the room did not settle");
+}
+
 fn pair() -> (Peer, Peer) {
     let a = Peer::seed(None);
     a.take();

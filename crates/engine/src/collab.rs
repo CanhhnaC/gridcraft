@@ -9,6 +9,11 @@
 //! it made ([`DocState::line_edits`]) and the flush writes them, and another replica's arrive as
 //! edits the engine makes itself ([`crate::cmd::sheet::apply_line_edits`]).
 //!
+//! Commands that sort or move cells by position log the sheet ([`DocState::moved_cells`]), and the
+//! flush says so. What the replica finds after an apply about changes made at once (another
+//! version kept, ranges that may point at old places, cells moved under someone typing) is told
+//! as a message ([`gridcraft_collab::Notice`]).
+//!
 //! Still refused with a message instead of being half supported: Undo and Redo, because a snapshot
 //! undo would also take back other people's edits.
 
@@ -19,10 +24,28 @@ use gridcraft_model::Workbook;
 
 use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session, Trust, UiRequest};
 
-pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Presence, SCHEMA, View, loro};
+pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Notice, Presence, SCHEMA, View, loro};
 
 pub const UNDO_OFF: &str = "Undo and Redo aren't available while co-editing yet.";
 pub const READ_ONLY: &str = "You can view this workbook but not edit it in this room.";
+pub const OBJECT_REPLACED: &str =
+    "Someone else changed a chart, picture, shape, table, rule or comment you changed at the same time, and their version was kept.";
+pub const SETTING_REPLACED: &str = "Someone else changed a sheet or workbook setting you changed at the same time, and their value was kept.";
+pub const NAME_REPLACED: &str = "Someone else changed a defined name you changed at the same time, and their definition was kept.";
+pub const RANGES_MAY_BE_OFF: &str = "Rows or columns were inserted or deleted while a chart, rule, table or other object on the same sheet was being changed. Check the ranges it uses.";
+pub const CELLS_MOVED: &str =
+    "Someone sorted or moved cells on a sheet you were editing at the same time. Check that your edits are where you expect them.";
+
+/// The message for what an apply found.
+pub fn notice_text(n: Notice) -> &'static str {
+    match n {
+        Notice::ObjectReplaced => OBJECT_REPLACED,
+        Notice::SettingReplaced => SETTING_REPLACED,
+        Notice::NameReplaced => NAME_REPLACED,
+        Notice::RangesMayBeOff => RANGES_MAY_BE_OFF,
+        Notice::CellsMoved => CELLS_MOVED,
+    }
+}
 
 /// How a document takes part in a room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -113,6 +136,7 @@ impl Session {
         if let Some(d) = self.docs.iter_mut().find(|d| d.uid == doc) {
             d.collab = Mode::Off;
             d.line_edits.clear();
+            d.moved_cells.clear();
         }
     }
 
@@ -156,6 +180,7 @@ impl Session {
             let Some(di) = self.document_index(doc) else { continue };
             if self.collab[ci].stopped.is_some() {
                 self.docs[di].line_edits.clear();
+                self.docs[di].moved_cells.clear();
             } else if !self.in_group(doc) {
                 self.sync_doc(ci, di);
             }
@@ -165,8 +190,9 @@ impl Session {
     fn sync_doc(&mut self, ci: usize, di: usize) {
         let c = &mut self.collab[ci];
         let d = &mut self.docs[di];
-        let flushed = if d.collab == Mode::Edit { c.replica.flush(&d.wb, &d.line_edits) } else { Ok(false) };
+        let flushed = if d.collab == Mode::Edit { c.replica.flush(&d.wb, &d.line_edits, &d.moved_cells) } else { Ok(false) };
         d.line_edits.clear();
+        d.moved_cells.clear();
         if d.collab == Mode::Edit {
             if let Err(e) = flushed {
                 let why = e.to_string();
@@ -188,9 +214,11 @@ impl Session {
         let calc = &mut d.calc;
         let replica = &mut c.replica;
         let mut redecoded = 0;
+        let mut notices = Vec::new();
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replica.apply(&before, crate::cmd::sheet::apply_line_edits, |wb, applied| {
                 redecoded = applied.redecoded;
+                notices.extend(applied.notices.iter().copied());
                 prepare(wb, applied.macros);
                 recalc(calc, wb, applied);
             })
@@ -198,6 +226,7 @@ impl Session {
         match applied {
             Ok(Ok(Some(wb))) => {
                 self.collab_redecoded += redecoded;
+                self.ui_requests.extend(notices.into_iter().map(|n| UiRequest::Message(notice_text(n).to_string())));
                 self.take_applied(di, &before, wb);
                 self.verify(ci, di, "apply");
             }

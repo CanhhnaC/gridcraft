@@ -17,6 +17,13 @@
 //! | `rowfmt:<id>`, `colfmt:<id>` | map | line → its height or width, format and outline as JSON, the style by key |
 //! | `tiles:<id>` | map | the tiles of cells the sheet has written, `<tile row>:<tile column>` |
 //! | `cells:<id>:<tile row>:<tile column>` | map | `<row line>,<column line>` → the cell ([`crate::cells`]) |
+//! | `objects:<id>` | map | `<field>/<key>` → an entry of one of the sheet's object lists and its place in the list ([`crate::blocks`]) |
+//! | `attached:<id>` | map | `<field>/<row line>,<column line>` → a comment, hyperlink or cell picture |
+//! | `names` | map | `<scope sheet id>/<name in lower case>` → a defined name and its place in the list, its scope by sheet id |
+//! | `blobs` | map | a hash of a long text (a picture's bytes) → the text, which blocks name by the hash |
+//!
+//! A commit that sorted or moved cells by position on some sheets carries the message
+//! [`MOVES_MESSAGE`] followed by their ids, comma-separated ([`crate::conflict`]).
 //!
 //! A cell's tile comes from the original lines its row and column descend from ([`Axis::root`]),
 //! so a cell stays in its tile when lines are inserted or deleted around it, and a line inserted
@@ -37,6 +44,9 @@ pub(crate) const WORKBOOK: &str = "workbook";
 pub(crate) const STYLES: &str = "styles";
 pub(crate) const SHEETS: &str = "sheets";
 pub(crate) const NAME_KEY: &str = "name";
+pub(crate) const NAMES: &str = "names";
+pub(crate) const BLOBS: &str = "blobs";
+pub(crate) const MOVES_MESSAGE: &str = "moves:";
 
 /// Rows and columns per tile. Loro decodes a container whole the first time it is read, so a tile
 /// of at most 2,048 cells keeps the first edit in a part of the sheet cheap whatever its shape.
@@ -45,6 +55,14 @@ pub(crate) const TILE_COLS: u32 = 32;
 
 pub(crate) fn sheet_root(id: &str) -> String {
     format!("sheet:{id}")
+}
+
+pub(crate) fn objects_root(id: &str) -> String {
+    format!("objects:{id}")
+}
+
+pub(crate) fn attached_root(id: &str) -> String {
+    format!("attached:{id}")
 }
 
 pub(crate) fn tiles_root(id: &str) -> String {
@@ -101,7 +119,11 @@ pub(crate) enum Root<'a> {
     Workbook,
     Styles,
     Sheets,
+    Names,
+    Blobs,
     Sheet(&'a str),
+    Objects(&'a str),
+    Attached(&'a str),
     Tiles(&'a str),
     Cells(&'a str, (u32, u32)),
     Axis(&'a str, bool, AxisPart),
@@ -114,12 +136,16 @@ pub(crate) fn parse_root(name: &str) -> Option<Root<'_>> {
         WORKBOOK => return Some(Root::Workbook),
         STYLES => return Some(Root::Styles),
         SHEETS => return Some(Root::Sheets),
+        NAMES => return Some(Root::Names),
+        BLOBS => return Some(Root::Blobs),
         _ => {}
     }
     let (kind, rest) = name.split_once(':')?;
     let axis = |rows: bool, part: AxisPart| Some(Root::Axis(rest, rows, part));
     match kind {
         "sheet" => Some(Root::Sheet(rest)),
+        "objects" => Some(Root::Objects(rest)),
+        "attached" => Some(Root::Attached(rest)),
         "tiles" => Some(Root::Tiles(rest)),
         "rows" => axis(true, AxisPart::Records),
         "cols" => axis(false, AxisPart::Records),
@@ -147,6 +173,9 @@ mod tests {
         let id = "a1b2c3.7";
         assert_eq!(parse_root(&sheet_root(id)), Some(Root::Sheet(id)));
         assert_eq!(parse_root(&tiles_root(id)), Some(Root::Tiles(id)));
+        assert_eq!(parse_root(&objects_root(id)), Some(Root::Objects(id)));
+        assert_eq!(parse_root(&attached_root(id)), Some(Root::Attached(id)));
+        assert_eq!(parse_root(NAMES), Some(Root::Names));
         assert_eq!(parse_root(&cells_root(id, (42, 3))), Some(Root::Cells(id, (42, 3))));
         assert_eq!(parse_root(&format_root(id, false)), Some(Root::Format(id, false)));
         for (rows, part) in [(true, 0), (false, 2)] {
