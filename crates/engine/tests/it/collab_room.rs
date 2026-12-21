@@ -1,10 +1,10 @@
 //! Sessions co-editing one workbook through their replicas, with the main check on: after every
 //! flush and every apply, each session's model equals a model read fresh from its document.
 
-use gridcraft_engine::Session;
 use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, STRUCTURE_OFF, UNDO_OFF};
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
+use gridcraft_engine::{Session, UiRequest};
 use serde_json::{Value as Json, json};
 
 pub struct Peer {
@@ -263,6 +263,18 @@ fn presence_names_the_sheet_by_its_room_id() {
     assert_eq!(seen.cell, CellRef::parse("C5").unwrap());
     let at = p[1].s.collab_sheet_index(p[1].doc, &seen.sheet).unwrap();
     assert_eq!(p[1].wb().sheets[at].name, p[0].wb().sheets[p[0].wb().active_sheet()].name);
+}
+
+#[test]
+fn seeding_tells_the_person_what_co_editors_wont_get() {
+    let mut s = Session::new();
+    s.new_workbook();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb).macros_unread = std::sync::Arc::new(vec![json!({"name": "Later"})]);
+    s.take_ui_requests();
+    let left_out = s.collab_seed(Link::new()).unwrap();
+    assert_eq!(left_out, ["macros from a newer GridCraft"]);
+    let told = s.take_ui_requests().into_iter().any(|r| matches!(r, UiRequest::Message(m) if m.contains("macros from a newer GridCraft")));
+    assert!(told, "the person is told, not only the caller");
 }
 
 #[test]

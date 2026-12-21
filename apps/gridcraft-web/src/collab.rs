@@ -139,12 +139,7 @@ impl State {
         if let (Some(open), Some(link)) = (self.open.take(), self.link.clone()) {
             let session = &mut app.session;
             let opened = match open {
-                Open::Seed => session.collab_seed(link).map(|left_out| {
-                    for what in left_out {
-                        log::warn!("co-editors won't get: {what}");
-                    }
-                    session.doc().map(|d| d.uid).ok()
-                }),
+                Open::Seed => session.collab_seed(link).map(|_| session.doc().map(|d| d.uid).ok()),
                 Open::Join(title) => session.collab_join(link, &title).map(|i| session.documents().get(i).map(|d| d.uid)),
             };
             match opened {

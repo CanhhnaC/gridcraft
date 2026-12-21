@@ -51,7 +51,7 @@ fn prepare(wb: &mut Workbook, macros: bool) {
 
 impl Session {
     /// Starts a room from the active workbook: writes all of it into `link`'s empty document. Only
-    /// one replica of a room seeds. Returns what co-editors won't get.
+    /// one replica of a room seeds. Returns what co-editors won't get, which the person is also told.
     pub fn collab_seed(&mut self, link: Link) -> Result<Vec<String>> {
         let d = self.doc_mut()?;
         if d.collab != Mode::Off {
@@ -63,6 +63,9 @@ impl Session {
         d.redo.clear();
         let doc = d.uid;
         self.collab.push(CoEdit { doc, replica, stopped: None });
+        if !left_out.is_empty() {
+            self.ui_requests.push(UiRequest::Message(format!("People co-editing this workbook won't get {}.", left_out.join("; "))));
+        }
         Ok(left_out)
     }
 
