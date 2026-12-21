@@ -1,0 +1,285 @@
+//! Real-time co-editing of an open workbook (plan 4.4). A document in a room keeps a
+//! [`gridcraft_collab::Replica`] beside its model. [`Session::collab_sync`] runs where nothing is
+//! half done: after each top-level command and after an undo group ends at the top level, and
+//! whenever the host has imported bytes. It first flushes what the model changed into the replica,
+//! then applies what other replicas sent: an apply makes no undo step, writes nothing back, and a
+//! panic in it leaves the model as it was and stops co-editing that workbook.
+//!
+//! Phase 1 limits, each refused with a message instead of being half supported:
+//! - Undo and Redo: a snapshot undo would also take back other people's edits.
+//! - Inserting or deleting rows or columns: cells are keyed by their original row and column, and
+//!   a shift would rewrite every cell after it.
+
+use std::sync::Arc;
+
+use gridcraft_collab::{Applied, Replica};
+use gridcraft_core::CellRef;
+use gridcraft_model::Workbook;
+
+use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session, Trust, UiRequest};
+
+pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, SCHEMA, View, loro};
+
+pub const UNDO_OFF: &str = "Undo and Redo aren't available while co-editing yet.";
+pub const STRUCTURE_OFF: &str = "Inserting or deleting rows or columns isn't available while co-editing yet.";
+pub const READ_ONLY: &str = "You can view this workbook but not edit it in this room.";
+
+/// How a document takes part in a room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Off,
+    Edit,
+    /// Changes from the room still arrive; commands that change the workbook are refused.
+    Read,
+}
+
+/// A document's place in a room.
+pub(crate) struct CoEdit {
+    doc: u64,
+    replica: Replica,
+    /// Why co-editing stopped (an update the replica could not take): nothing syncs any more.
+    stopped: Option<String>,
+}
+
+/// The finishing a workbook read from a room gets, as one read from a JSON file does: macros that
+/// arrived as entries are checked and loaded, and calculation settings are brought into range.
+fn prepare(wb: &mut Workbook, macros: bool) {
+    if macros {
+        crate::macros::load(wb);
+    }
+    let (iterations, change) = (wb.calc.max_iterations, wb.calc.max_change);
+    wb.calc.set_max_iterations(iterations);
+    wb.calc.set_max_change(change);
+    wb.refresh_equations();
+}
+
+impl Session {
+    /// Starts a room from the active workbook: writes all of it into `link`'s empty document. Only
+    /// one replica of a room seeds (D6). Returns what co-editors won't get.
+    pub fn collab_seed(&mut self, link: Link) -> Result<Vec<String>> {
+        let d = self.doc_mut()?;
+        if d.collab != Mode::Off {
+            return Err(EngineError::Other("This workbook is already co-edited.".into()));
+        }
+        let (replica, left_out) = Replica::seed(link, d.wb.clone()).map_err(|e| EngineError::Other(e.to_string()))?;
+        d.collab = Mode::Edit;
+        d.undo.clear();
+        d.redo.clear();
+        let doc = d.uid;
+        self.collab.push(CoEdit { doc, replica, stopped: None });
+        Ok(left_out)
+    }
+
+    /// Opens the workbook a room holds (or a placeholder sheet until its first update arrives) as
+    /// a new document. Returns its index.
+    pub fn collab_join(&mut self, link: Link, title: &str) -> Result<usize> {
+        let (replica, wb) = Replica::join(link, |wb| prepare(wb, !wb.macros_read.is_empty())).map_err(|e| EngineError::Other(e.to_string()))?;
+        let mut d = DocState::new((*wb).clone(), None, title.to_string(), Trust::FromFile);
+        d.collab = Mode::Edit;
+        let doc = d.uid;
+        let i = self.add_document(d);
+        self.collab.push(CoEdit { doc, replica, stopped: None });
+        self.collab_sync();
+        Ok(i)
+    }
+
+    /// The bytes side of the document `doc`'s replica, for a host to import, export and take
+    /// updates while it runs no command.
+    pub fn collab_link(&self, doc: u64) -> Option<Link> {
+        self.coedit(doc).map(|c| c.replica.link().clone())
+    }
+
+    /// Whether the document is in a room, and how.
+    pub fn collab_mode(&self, doc: u64) -> Mode {
+        self.docs.iter().find(|d| d.uid == doc).map_or(Mode::Off, |d| d.collab)
+    }
+
+    /// Why co-editing of `doc` stopped, when it has.
+    pub fn collab_stopped(&self, doc: u64) -> Option<&str> {
+        self.coedit(doc).and_then(|c| c.stopped.as_deref())
+    }
+
+    pub fn collab_set_read_only(&mut self, doc: u64, read_only: bool) {
+        if let Some(d) = self.docs.iter_mut().find(|d| d.uid == doc && d.collab != Mode::Off) {
+            d.collab = if read_only { Mode::Read } else { Mode::Edit };
+        }
+        self.collab_sync();
+    }
+
+    /// Takes the document out of its room. It stays open with what it holds.
+    pub fn collab_leave(&mut self, doc: u64) {
+        self.collab.retain(|c| c.doc != doc);
+        if let Some(d) = self.docs.iter_mut().find(|d| d.uid == doc) {
+            d.collab = Mode::Off;
+        }
+    }
+
+    /// Imports an update or snapshot from the room into `doc`'s replica and syncs.
+    pub fn collab_import(&mut self, doc: u64, bytes: &[u8]) -> Result<()> {
+        let link = self.collab_link(doc).ok_or_else(|| EngineError::Other("This workbook isn't co-edited.".into()))?;
+        link.import(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+        self.collab_sync();
+        Ok(())
+    }
+
+    /// Where this person is in `doc`, as other replicas can find it: the active sheet's id in the
+    /// room and the active cell.
+    pub fn collab_presence(&self, doc: u64) -> Option<(String, CellRef)> {
+        let c = self.coedit(doc)?;
+        let d = self.docs.iter().find(|d| d.uid == doc)?;
+        let sheet = d.wb.sheets.get(d.wb.active_sheet())?;
+        Some((c.replica.sheet_id(sheet)?.to_string(), d.selection.active))
+    }
+
+    /// The index in `doc`'s workbook of the sheet the room knows as `id`.
+    pub fn collab_sheet_index(&self, doc: u64, id: &str) -> Option<usize> {
+        let c = self.coedit(doc)?;
+        let d = self.docs.iter().find(|d| d.uid == doc)?;
+        d.wb.sheets.iter().position(|s| c.replica.sheet_id(s) == Some(id))
+    }
+
+    fn coedit(&self, doc: u64) -> Option<&CoEdit> {
+        self.collab.iter().find(|c| c.doc == doc)
+    }
+
+    /// Flushes and applies every co-edited document where that is safe now: not while a command
+    /// runs or an undo group is open on it (that waits for the group to end).
+    pub fn collab_sync(&mut self) {
+        if self.running > 0 {
+            return;
+        }
+        self.collab.retain(|c| self.docs.iter().any(|d| d.uid == c.doc && d.collab != Mode::Off));
+        for ci in 0..self.collab.len() {
+            let doc = self.collab[ci].doc;
+            if self.collab[ci].stopped.is_none()
+                && !self.in_group(doc)
+                && let Some(di) = self.document_index(doc)
+            {
+                self.sync_doc(ci, di);
+            }
+        }
+    }
+
+    fn sync_doc(&mut self, ci: usize, di: usize) {
+        let c = &mut self.collab[ci];
+        let d = &mut self.docs[di];
+        if d.collab == Mode::Edit {
+            if let Err(e) = c.replica.flush(&d.wb) {
+                let why = e.to_string();
+                c.stopped = Some(why.clone());
+                self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
+                return;
+            }
+            d.undo.clear();
+            d.redo.clear();
+            if !c.replica.pending() {
+                self.verify(ci, di, "flush");
+                return;
+            }
+        }
+        if !c.replica.pending() {
+            return;
+        }
+        let before = d.wb.clone();
+        let calc = &mut d.calc;
+        let replica = &mut c.replica;
+        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            replica.apply(&before, |wb, applied| {
+                prepare(wb, applied.macros);
+                recalc(calc, wb, applied);
+            })
+        }));
+        match applied {
+            Ok(Ok(Some(wb))) => {
+                self.take_applied(di, &before, wb);
+                self.verify(ci, di, "apply");
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => {
+                let why = e.to_string();
+                if matches!(e, Error::Schema(_)) {
+                    d.collab = Mode::Read;
+                }
+                c.stopped = Some(why.clone());
+                self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
+            }
+            Err(_) => {
+                d.wb = before;
+                d.calc.rebuild(&d.wb);
+                let why = "an update from the room could not be applied".to_string();
+                c.stopped = Some(why.clone());
+                self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}. Your copy is kept as it was.")));
+            }
+        }
+    }
+
+    /// Makes `wb`, the model with a remote change applied, the document's: no undo step, and the
+    /// selections follow their sheets.
+    fn take_applied(&mut self, di: usize, before: &Arc<Workbook>, wb: Arc<Workbook>) {
+        let active_doc = self.active == di;
+        let d = &mut self.docs[di];
+        let active_uid = before.sheets.get(before.active_sheet()).map(|s| s.uid.get());
+        let old: Vec<u64> = before.sheets.iter().map(|s| s.uid.get()).collect();
+        d.sheet_selections = wb
+            .sheets
+            .iter()
+            .map(|s| old.iter().position(|u| *u == s.uid.get()).and_then(|i| d.sheet_selections.get(i).cloned()).unwrap_or_default())
+            .collect();
+        let kept_active = active_uid.is_some_and(|u| wb.sheets.get(wb.active_sheet()).is_some_and(|s| s.uid.get() == u));
+        d.wb = wb;
+        d.revision += 1;
+        if !kept_active {
+            let mut sel = Selection::default();
+            if let Some(sh) = d.wb.active() {
+                sel.expand_merges(sh);
+            }
+            d.selection = sel;
+            if active_doc {
+                self.mode = EditMode::Ready;
+            }
+        }
+    }
+
+    /// The main check: the document's model equals a model read fresh from its replica's
+    /// document. `None` when they are equal.
+    pub fn collab_check(&self, doc: u64) -> Option<String> {
+        let c = self.coedit(doc)?;
+        let d = self.docs.iter().find(|d| d.uid == doc)?;
+        let mut fresh = c.replica.materialize();
+        let macros = !fresh.macros_read.is_empty();
+        prepare(&mut fresh, macros);
+        View::of(&d.wb).difference(&View::of(&fresh))
+    }
+
+    fn verify(&mut self, ci: usize, di: usize, after: &str) {
+        if !self.collab_verify {
+            return;
+        }
+        let doc = self.docs[di].uid;
+        if let Some(diff) = self.collab_check(doc) {
+            let peer = self.collab[ci].replica.link().peer();
+            self.collab_violations.push(format!("after {after} on peer {peer:x}: {diff}"));
+        }
+    }
+}
+
+fn recalc(calc: &mut gridcraft_calc::Calc, wb: &mut Workbook, applied: &Applied) {
+    if applied.structure {
+        calc.recalc_all(wb);
+    } else if !applied.cells.is_empty() {
+        calc.cells_changed(wb, &applied.cells);
+    }
+}
+
+/// Why a command can't run on a co-edited document now, if it can't.
+pub(crate) fn refusal(s: &Session, spec: &crate::CommandSpec) -> Option<&'static str> {
+    let d = s.active()?;
+    (d.collab == Mode::Read && spec.undoable).then_some(READ_ONLY)
+}
+
+/// Whether a commit making `edits` on `d` must be refused.
+pub(crate) fn refuses_edits(d: &DocState, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
+    use gridcraft_formula::adjust::Edit;
+    d.collab != Mode::Off && edits.iter().any(|(_, e)| matches!(e, Edit::Insert { .. } | Edit::Delete { .. }))
+}

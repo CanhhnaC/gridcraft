@@ -8,6 +8,8 @@ mod chart_default_style;
 mod chart_line_stacked100;
 mod chart_scatter_series_x;
 mod chart_workbook_names;
+mod collab_converge;
+mod collab_room;
 mod command_sequence_fuzz;
 mod cross_sheet_cut;
 mod csv_export_budget;

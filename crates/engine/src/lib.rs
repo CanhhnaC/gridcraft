@@ -12,6 +12,7 @@ pub mod chart_data;
 mod chart_svg;
 mod clip_html;
 pub mod cmd;
+pub mod collab;
 pub mod display;
 pub mod file_access;
 pub mod fill;
@@ -234,6 +235,8 @@ pub struct DocState {
     /// The Distinct Count PivotTable value fields (sheet, pivot, value) an .xlsx save has already
     /// told the user about (#3336), so only a field not yet disclosed raises the notice again.
     pub distinct_disclosed: Vec<(usize, usize, usize)>,
+    /// Whether the workbook is co-edited in a room ([`collab`]).
+    pub collab: collab::Mode,
 }
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -406,6 +409,7 @@ impl DocState {
             edits: None,
             go_to_recent: vec![],
             distinct_disclosed: vec![],
+            collab: collab::Mode::Off,
         }
     }
     /// Report whether the current workbook differs from the last saved snapshot.
@@ -676,6 +680,15 @@ pub struct Session {
     /// Measures cell text for AutoFit Column Width. Without it (CLI, MCP) AutoFit uses
     /// [`cmd::format::approx_text_width`].
     pub text_width: Option<TextWidth>,
+    /// The co-edited documents and their replicas ([`collab`]).
+    collab: Vec<collab::CoEdit>,
+    /// How many `execute` calls are running, counted around the whole call (`depth` is not), so
+    /// co-editing syncs only between top-level commands.
+    running: u32,
+    /// Runs the co-editing main check after every flush and apply ([`Session::collab_check`]) and
+    /// keeps what it finds in `collab_violations`. Tests turn it on.
+    pub collab_verify: bool,
+    pub collab_violations: Vec<String>,
 }
 
 /// The region a tag names (`pt-BR`, case and `_` insensitive); an error listing the valid tags
@@ -940,6 +953,9 @@ impl Session {
     fn prepare_command(&mut self, id: &str) -> Result<(&'static CommandSpec, bool)> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         self.ensure_command_enabled(id, spec)?;
+        if let Some(why) = collab::refusal(self, spec) {
+            return Err(EngineError::Disabled(id.to_string(), why.into()));
+        }
         // A debugger whose undo group something else ended locks nothing any more (`macro.debug`
         // itself says that the run had ended).
         if id != "macro.debug" {
@@ -994,7 +1010,18 @@ impl Session {
     /// Runs a command by id. Undoable commands record a history step when the workbook changed,
     /// unless an undo group is open on the document (the group then makes the step).
     /// Panics inside commands are caught and reported; the workbook is restored.
+    /// A top-level command is followed by a co-editing sync ([`Session::collab_sync`]).
     pub fn execute(&mut self, id: &str, params: Json) -> Result<Json> {
+        self.running = self.running.saturating_add(1);
+        let r = self.run_command(id, params);
+        self.running = self.running.saturating_sub(1);
+        if !self.collab.is_empty() {
+            self.collab_sync();
+        }
+        r
+    }
+
+    fn run_command(&mut self, id: &str, params: Json) -> Result<Json> {
         let (spec, query) = self.prepare_command(id)?;
         // Independent preference commands during a paused debug run must survive
         // a later macro rollback. Steps execute with the debugger's machine out.
@@ -1284,6 +1311,9 @@ impl Session {
         if self.depth == 0 {
             self.trim_history();
         }
+        if !self.collab.is_empty() {
+            self.collab_sync();
+        }
         Ok(changed)
     }
 
@@ -1372,6 +1402,9 @@ impl Session {
         let kept = self.group_step.as_ref().is_some_and(|st| st.doc == g.doc && st.len == g.start && Arc::ptr_eq(&st.after, &d.wb));
         if !kept && !self.groups.iter().any(|o| o.doc == g.doc) {
             self.group_step = Some(GroupStep { doc: g.doc, after: d.wb.clone(), selection: d.selection.clone(), len: g.start, stepped: false });
+        }
+        if !self.collab.is_empty() {
+            self.collab_sync();
         }
         Ok(())
     }
