@@ -4,9 +4,9 @@
 //! A keystroke is `Session::execute("cell.set")` on a random cell of a 1M-cell workbook (the
 //! shapes of `gridcraft-collab`'s bench), which includes the co-editing sync that follows every
 //! top-level command. `plain` runs without a room, `seeder` in the session that started the room,
-//! `joiner` in a session that opened it from a snapshot (its blocks decode on first touch). The
-//! joiner also times taking one remote cell in through `Session::collab_import`. Run the modes in
-//! alternation for comparable numbers.
+//! `joiner` in a session that opened it from a snapshot (its tiles of 64 rows by 32 columns decode
+//! on first touch). The joiner also times taking one remote cell in through
+//! `Session::collab_import`. Run the modes in alternation for comparable numbers.
 
 #![allow(clippy::disallowed_methods)] // a native-only benchmark: wasm never runs it
 
@@ -37,6 +37,7 @@ fn main() {
     let open = t.elapsed();
     let mut other: Option<Session> = None;
     let mut setup = Duration::ZERO;
+    let mut room = String::new();
     if mode != "plain" {
         let t = Instant::now();
         let link = Link::new();
@@ -47,13 +48,17 @@ fn main() {
     if mode == "joiner" {
         let seeder = s;
         let doc = seeder.doc().expect("a document").uid;
+        let t = Instant::now();
         let snapshot = seeder.collab_link(doc).expect("a link").snapshot().expect("snapshot");
+        let export = t.elapsed();
         let t = Instant::now();
         let joined = Link::new();
         joined.import(&snapshot).expect("import");
+        let import = t.elapsed();
         s = Session::new();
         s.collab_join(joined, "Room").expect("join");
         setup = t.elapsed();
+        room = format!("snapshot {} bytes, export {}, import {}, ", snapshot.len(), ms(export), ms(import));
         other = Some(seeder);
     }
     let doc = s.doc().expect("a document").uid;
@@ -73,7 +78,7 @@ fn main() {
         let t = Instant::now();
         s.execute("cell.set", json!({"cell": at.a1(), "input": format!("{}.5", i)})).expect("cell.set");
         let took = t.elapsed();
-        if touched.insert(at.row / 100) && mode == "joiner" {
+        if touched.insert(tile(at)) && mode == "joiner" {
             first.push(took)
         } else {
             steady.push(took)
@@ -87,7 +92,7 @@ fn main() {
             seeder.execute("cell.set", json!({"cell": at.a1(), "input": format!("remote {i}")})).expect("cell.set");
             let sdoc = seeder.doc().expect("a document").uid;
             let update = seeder.collab_link(sdoc).expect("a link").take_local().expect("an update");
-            touched.insert(at.row / 100);
+            touched.insert(tile(at));
             let t = Instant::now();
             s.collab_import(doc, &update).expect("import");
             imports.push(t.elapsed());
@@ -98,9 +103,9 @@ fn main() {
         }
     }
     println!("shape {shape}, mode {mode}: {rows} x {cols}, {reps} keystrokes");
-    println!("open {}, room setup {}", ms(open), ms(setup));
+    println!("open {}, {room}room setup {}", ms(open), ms(setup));
     if mode == "joiner" {
-        println!("cell.set in a block not touched before: {}", stats(&mut first));
+        println!("cell.set in a tile not touched before: {}", stats(&mut first));
     }
     println!("cell.set: {}", stats(&mut steady));
     if !bytes.is_empty() {
@@ -110,6 +115,12 @@ fn main() {
     if !imports.is_empty() {
         println!("remote cell, collab_import (import, apply, recalc): {}", stats(&mut imports));
     }
+}
+
+/// The document tile a cell's key lives in (`gridcraft_collab::schema`), for a sheet with no line
+/// inserted or deleted.
+fn tile(at: CellRef) -> (u32, u32) {
+    (at.row / 64, at.col / 32)
 }
 
 fn workbook(rows: u32, cols: u32) -> Workbook {

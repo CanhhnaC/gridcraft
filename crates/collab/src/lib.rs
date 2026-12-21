@@ -6,8 +6,10 @@
 
 pub use loro;
 
+mod axis;
 mod cells;
 mod fields;
+mod formula;
 mod presence;
 mod replica;
 pub mod schema;
@@ -15,6 +17,6 @@ mod styles;
 mod view;
 
 pub use presence::Presence;
-pub use replica::{Applied, Error, LOCAL_ORIGIN, Link, Replica};
+pub use replica::{AXIS_ORIGIN, Applied, Error, LOCAL_ORIGIN, Link, Replica};
 pub use schema::SCHEMA;
 pub use view::View;

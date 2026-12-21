@@ -1,24 +1,35 @@
 //! A workbook's replica: the Loro document and the "synced" workbook, the model as it was when the
 //! document last matched it. A flush writes what the model changed since then; an apply reads what
 //! imports changed and edits the model.
+//!
+//! Cells, line formats and formula references are keyed by line ids ([`crate::axis`]), so rows and
+//! columns inserted or deleted are written as what they are: the cells they move keep their keys,
+//! and an apply makes the same edit with the engine, then reads again what only the document knows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gridcraft_core::CellRef;
-use gridcraft_model::{Cell, Sheet, Style, StyleId, StyleTable, Workbook};
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS};
+use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
+use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
 use loro::event::{Diff, DiffEvent};
 use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer};
 
-use crate::cells::{decode, encode};
+use crate::axis::{self, Axis, Line};
+use crate::cells;
 use crate::fields::{self, Fields, SHEET_REST, WORKBOOK_REST};
+use crate::formula::{self, Book, SheetLines};
 use crate::schema::{self, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
 
 /// The origin of the commits a flush makes.
 pub const LOCAL_ORIGIN: &str = "local";
+
+/// The origin of the commits that write the records of inserted lines, apart from the rest of a
+/// flush: an undo leaves them alone, as a record is never removed.
+pub const AXIS_ORIGIN: &str = "axis";
 
 /// Past this many changed cells in pending imports (a room's first load), an apply reads every
 /// sheet again instead of the cells one by one.
@@ -143,13 +154,22 @@ struct Inbox {
     sheets: bool,
     workbook: BTreeSet<String>,
     sheet_keys: BTreeMap<String, BTreeSet<String>>,
-    cells: BTreeMap<(String, u32), BTreeSet<String>>,
+    axes: BTreeSet<String>,
+    formats: BTreeMap<(String, bool), BTreeSet<String>>,
+    cells: BTreeMap<(String, (u32, u32)), BTreeSet<String>>,
     cell_count: usize,
 }
 
 impl Inbox {
     fn is_empty(&self) -> bool {
-        !self.reload && !self.meta && !self.sheets && self.workbook.is_empty() && self.sheet_keys.is_empty() && self.cells.is_empty()
+        !self.reload
+            && !self.meta
+            && !self.sheets
+            && self.workbook.is_empty()
+            && self.sheet_keys.is_empty()
+            && self.axes.is_empty()
+            && self.formats.is_empty()
+            && self.cells.is_empty()
     }
 
     fn take(&mut self, e: &DiffEvent<'_>) {
@@ -169,12 +189,16 @@ impl Inbox {
                 Root::Meta => self.meta = true,
                 Root::Sheets => self.sheets = true,
                 Root::Workbook => self.workbook.extend(keys()),
-                Root::Styles | Root::Blocks(_) => {}
+                Root::Styles | Root::Tiles(_) => {}
                 Root::Sheet(id) => self.sheet_keys.entry(id.to_string()).or_default().extend(keys()),
-                Root::Cells(id, block) => {
+                Root::Axis(id, _, _) => {
+                    self.axes.insert(id.to_string());
+                }
+                Root::Format(id, rows) => self.formats.entry((id.to_string(), rows)).or_default().extend(keys()),
+                Root::Cells(id, tile) => {
                     let keys = keys();
                     self.cell_count = self.cell_count.saturating_add(keys.len());
-                    self.cells.entry((id.to_string(), block)).or_default().extend(keys);
+                    self.cells.entry((id.to_string(), tile)).or_default().extend(keys);
                 }
             }
         }
@@ -184,7 +208,7 @@ impl Inbox {
     }
 }
 
-/// What an apply changed, for recalculation.
+/// What an apply changed, for recalculation and for what the engine keeps by position.
 #[derive(Debug, Default)]
 pub struct Applied {
     /// Cells whose content changed, by sheet index in the new model.
@@ -193,6 +217,114 @@ pub struct Applied {
     pub structure: bool,
     /// Macros arrived as JSON entries (`Workbook::macros_read`) for the engine to load.
     pub macros: bool,
+    /// Rows and columns other replicas inserted or deleted, by sheet index in the new model, as
+    /// the edits that made them here: selections and other positions follow them.
+    pub edits: Vec<(usize, Vec<Edit>)>,
+    /// Formulas the engine's edit left other than the document reads them now; each was set to
+    /// what the document gives.
+    pub redecoded: usize,
+}
+
+/// The sheets an apply moved lines in, by id: their lines before, and the edits that moved them.
+type Moved = HashMap<String, (Lines, Vec<Edit>)>;
+
+/// One sheet's rows and columns ([`crate::axis`]).
+#[derive(Clone, Debug)]
+struct Lines {
+    rows: Axis,
+    cols: Axis,
+}
+
+impl Lines {
+    fn plain() -> Lines {
+        Lines { rows: Axis::new(MAX_ROWS), cols: Axis::new(MAX_COLS) }
+    }
+
+    fn read(doc: &LoroDoc, id: &str) -> Lines {
+        Lines { rows: axis::Maps::of(doc, id, true).read(MAX_ROWS), cols: axis::Maps::of(doc, id, false).read(MAX_COLS) }
+    }
+
+    fn axis(&self, rows: bool) -> &Axis {
+        if rows { &self.rows } else { &self.cols }
+    }
+}
+
+/// The sheets of `wb` the room knows, as (room id, name) in tab order.
+fn sheet_names(ids: &HashMap<u64, String>, wb: &Workbook) -> Vec<(String, String)> {
+    wb.sheets.iter().filter_map(|s| Some((ids.get(&s.uid.get())?.clone(), s.name.clone()))).collect()
+}
+
+fn book<'a>(names: &'a [(String, String)], lines: impl Fn(&str) -> Option<&'a Lines>) -> Book<'a> {
+    let sheets = names
+        .iter()
+        .filter_map(|(id, name)| {
+            let l = lines(id)?;
+            Some(SheetLines { id, name, rows: &l.rows, cols: &l.cols })
+        })
+        .collect();
+    Book { sheets }
+}
+
+/// The document text of `cell` on sheet `id`.
+fn cell_text(styles: &mut Styles, table: &StyleTable, cell: &Cell, id: &str, book: &Book<'_>) -> String {
+    let style = styles.name(table, cell.style);
+    let host = book.sheets.iter().find(|s| s.id == id);
+    cells::encode(cell, style.as_ref().map(|n| n.key.as_str()), |f| f.with_expr(|e| formula::encode(&f.text, Some(e), host?, book)).flatten())
+}
+
+/// The line edits among `edits`: (rows, at, count, insert).
+fn line_edit(e: &Edit) -> Option<(bool, u32, u32, bool)> {
+    match e {
+        Edit::Insert { axis, at, count } => Some((*axis == EditAxis::Rows, *at, *count, true)),
+        Edit::Delete { axis, at, count } => Some((*axis == EditAxis::Rows, *at, *count, false)),
+        _ => None,
+    }
+}
+
+fn with_line(at: CellRef, rows: bool, v: u32) -> CellRef {
+    if rows { CellRef::new(v, at.col) } else { CellRef::new(at.row, v) }
+}
+
+/// Where the cell at `at` goes through `edits`; `None` once a line it is on is deleted or pushed off
+/// the sheet.
+fn forward(at: CellRef, edits: &[Edit]) -> Option<CellRef> {
+    let mut at = at;
+    for (rows, start, count, insert) in edits.iter().filter_map(line_edit) {
+        let v = if rows { at.row } else { at.col };
+        let moved = if v < start {
+            v
+        } else if insert {
+            v.checked_add(count)?
+        } else if v - start < count {
+            return None;
+        } else {
+            v - count
+        };
+        at = with_line(at, rows, moved);
+        if !at.is_valid() {
+            return None;
+        }
+    }
+    Some(at)
+}
+
+/// Where the cell now at `at` was before `edits`; `None` for one on a line they inserted.
+fn backward(at: CellRef, edits: &[Edit]) -> Option<CellRef> {
+    let mut at = at;
+    for (rows, start, count, insert) in edits.iter().rev().filter_map(line_edit) {
+        let v = if rows { at.row } else { at.col };
+        let was = if v < start {
+            v
+        } else if !insert {
+            v.checked_add(count)?
+        } else if v - start < count {
+            return None;
+        } else {
+            v - count
+        };
+        at = with_line(at, rows, was);
+    }
+    Some(at)
 }
 
 /// A workbook's replica in a room.
@@ -201,8 +333,10 @@ pub struct Replica {
     synced: Arc<Workbook>,
     ids: HashMap<u64, String>,
     next_sheet: u64,
+    next_line: u64,
     styles: Styles,
     written_styles: HashSet<String>,
+    lines: HashMap<String, Lines>,
     inbox: Arc<Mutex<Inbox>>,
     events: Option<loro::Subscription>,
 }
@@ -214,8 +348,10 @@ impl Replica {
             synced,
             ids: HashMap::new(),
             next_sheet: 0,
+            next_line: 0,
             styles: Styles::default(),
             written_styles: HashSet::new(),
+            lines: HashMap::new(),
             inbox: Arc::new(Mutex::new(Inbox::default())),
             events: None,
         }
@@ -238,7 +374,7 @@ impl Replica {
         let mut r = Replica::new(link, wb.clone());
         loro(r.link.doc.get_map(schema::META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
         let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
-        r.write(&blank, &wb, true)?;
+        r.write(&blank, &wb, &[], true)?;
         r.listen();
         Ok((r, left_out(&wb)))
     }
@@ -278,13 +414,15 @@ impl Replica {
     }
 
     /// Writes what `model` changed since the last flush or apply, as one commit with origin
-    /// [`LOCAL_ORIGIN`]. Returns whether the model had changed.
-    pub fn flush(&mut self, model: &Arc<Workbook>) -> Result<bool, Error> {
+    /// [`LOCAL_ORIGIN`]. `edits` are the rows and columns inserted and deleted since, by sheet uid,
+    /// in the order they were made (other edits among them are skipped): they are written as what
+    /// they are, so the cells they move keep their keys. Returns whether the model had changed.
+    pub fn flush(&mut self, model: &Arc<Workbook>, edits: &[(u64, Edit)]) -> Result<bool, Error> {
         if Arc::ptr_eq(model, &self.synced) {
             return Ok(false);
         }
         let old = self.synced.clone();
-        let names = self.write(&old, model, false)?;
+        let names = self.write(&old, model, edits, false)?;
         self.synced = model.clone();
         if names && self.names_differ(model) {
             lock(&self.inbox).sheets = true;
@@ -299,13 +437,21 @@ impl Replica {
         let ids = sheet_ids(doc);
         let names = display_names(&ids.iter().map(|id| sheet_name(doc, id)).collect::<Vec<_>>());
         let shown: HashMap<&String, &String> = ids.iter().zip(&names).collect();
-        model.sheets.iter().any(|s| self.id_of(s).and_then(|id| shown.get(id)).is_some_and(|name| **name != s.name))
+        model.sheets.iter().any(|s| self.ids.get(&s.uid.get()).and_then(|id| shown.get(id)).is_some_and(|name| **name != s.name))
     }
 
     /// Takes what imports changed into `model`. Flush first: a change still only in the model
-    /// would be overwritten. `finish` recalculates and prepares the new model as the engine does
-    /// after an edit. `None` when nothing arrived.
-    pub fn apply(&mut self, model: &Arc<Workbook>, finish: impl FnOnce(&mut Workbook, &Applied)) -> Result<Option<Arc<Workbook>>, Error> {
+    /// would be overwritten. Rows and columns other replicas inserted or deleted are made with
+    /// `structural`, the engine's own edit (on the sheet at that index: it moves the cells and
+    /// everything else placed on the sheet and rewrites the references); `false` when it refused,
+    /// and the workbook is read again. `finish` recalculates and prepares the new model as the
+    /// engine does after an edit. `None` when nothing arrived.
+    pub fn apply(
+        &mut self,
+        model: &Arc<Workbook>,
+        structural: impl FnMut(&mut Workbook, usize, &[Edit]) -> bool,
+        finish: impl FnOnce(&mut Workbook, &Applied),
+    ) -> Result<Option<Arc<Workbook>>, Error> {
         let inbox = std::mem::take(&mut *lock(&self.inbox));
         if inbox.is_empty() {
             return Ok(None);
@@ -317,7 +463,7 @@ impl Replica {
         }
         let mut wb = (**model).clone();
         let normal_changed = inbox.meta && read_normal(&self.link.doc) != *wb.styles.get(StyleId::DEFAULT);
-        let applied = if inbox.reload || normal_changed { self.reload(&mut wb) } else { self.apply_changes(&mut wb, &inbox) };
+        let applied = if inbox.reload || normal_changed { self.reload(&mut wb) } else { self.apply_changes(&mut wb, &inbox, structural) };
         finish(&mut wb, &applied);
         self.synced = Arc::new(wb);
         Ok(Some(self.synced.clone()))
@@ -330,10 +476,11 @@ impl Replica {
         let mut styles = Styles::default();
         let mut wb = Workbook { sheets: Vec::new(), styles: StyleTable::with_default(read_normal(doc)), ..Workbook::new() };
         wb = fields::workbook_from(&wb, WORKBOOK_REST, &read_fields(&doc.get_map(schema::WORKBOOK)));
-        let ids = sheet_ids(doc);
-        let names = display_names(&ids.iter().map(|id| sheet_name(doc, id)).collect::<Vec<_>>());
-        for (id, name) in ids.iter().zip(names) {
-            let sheet = read_sheet(doc, id, &Sheet::new(name), &mut wb.styles, &mut styles);
+        let names = room_names(doc);
+        let lines: HashMap<String, Lines> = names.iter().map(|(id, _)| (id.clone(), Lines::read(doc, id))).collect();
+        let book = book(&names, |id| lines.get(id));
+        for host in &book.sheets {
+            let sheet = read_sheet(doc, host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
             wb.sheets.push(Arc::new(sheet));
         }
         if wb.sheets.is_empty() {
@@ -347,8 +494,8 @@ impl Replica {
         self.ids.get(&sheet.uid.get()).map(String::as_str)
     }
 
-    fn id_of(&self, sheet: &Sheet) -> Option<&String> {
-        self.ids.get(&sheet.uid.get())
+    fn index_of(&self, wb: &Workbook, id: &str) -> Option<usize> {
+        wb.sheets.iter().position(|s| self.ids.get(&s.uid.get()).is_some_and(|x| x == id))
     }
 
     /// Reads every sheet, the workbook's fields and its Normal style again, keeping each known
@@ -356,71 +503,58 @@ impl Replica {
     fn reload(&mut self, wb: &mut Workbook) -> Applied {
         let doc = self.link.doc.clone();
         let active = wb.sheets.get(wb.active_sheet()).map(|s| s.uid.get());
-        let local: HashMap<String, Arc<Sheet>> = wb.sheets.iter().filter_map(|s| Some((self.id_of(s)?.clone(), s.clone()))).collect();
+        let local: HashMap<String, Arc<Sheet>> = wb.sheets.iter().filter_map(|s| Some((self.ids.get(&s.uid.get())?.clone(), s.clone()))).collect();
         let fresh = Workbook { sheets: Vec::new(), styles: StyleTable::with_default(read_normal(&doc)), ..wb.clone() };
         *wb = fields::workbook_from(&fresh, WORKBOOK_REST, &read_fields(&doc.get_map(schema::WORKBOOK)));
-        let ids = sheet_ids(&doc);
-        let names = display_names(&ids.iter().map(|id| sheet_name(&doc, id)).collect::<Vec<_>>());
-        for (id, name) in ids.iter().zip(names) {
-            let base = match local.get(id) {
-                Some(s) => Sheet { name, cells: Default::default(), ..(**s).clone() },
-                None => Sheet::new(name),
+        let names = room_names(&doc);
+        for (id, _) in &names {
+            self.lines.insert(id.clone(), Lines::read(&doc, id));
+        }
+        let book = book(&names, |id| self.lines.get(id));
+        for host in &book.sheets {
+            let base = match local.get(host.id) {
+                Some(s) => Sheet { name: host.name.to_string(), cells: Default::default(), ..(**s).clone() },
+                None => Sheet::new(host.name),
             };
-            let sheet = read_sheet(&doc, id, &base, &mut wb.styles, &mut self.styles);
-            self.ids.insert(sheet.uid.get(), id.clone());
+            let sheet = read_sheet(&doc, host, &book, &base, &mut wb.styles, &mut self.styles);
+            self.ids.insert(sheet.uid.get(), host.id.to_string());
             wb.sheets.push(Arc::new(sheet));
         }
         if wb.sheets.is_empty() {
             wb.sheets.push(Arc::new(Sheet::new("Sheet1")));
         }
         wb.set_active_sheet(active.and_then(|uid| wb.sheets.iter().position(|s| s.uid.get() == uid)).unwrap_or(0));
-        Applied { cells: Vec::new(), structure: true, macros: !wb.macros_read.is_empty() }
+        Applied { structure: true, macros: !wb.macros_read.is_empty(), ..Applied::default() }
     }
 
-    fn apply_changes(&mut self, wb: &mut Workbook, inbox: &Inbox) -> Applied {
+    fn apply_changes(&mut self, wb: &mut Workbook, inbox: &Inbox, structural: impl FnMut(&mut Workbook, usize, &[Edit]) -> bool) -> Applied {
         let doc = self.link.doc.clone();
         let mut applied = Applied::default();
         let mut loaded: HashSet<String> = HashSet::new();
         let renamed = inbox.sheet_keys.values().any(|keys| keys.contains(NAME_KEY));
+        let before = (wb.clone(), sheet_names(&self.ids, wb));
         if inbox.sheets || renamed {
+            if self.sheet_returned(&doc, wb, inbox) {
+                return self.reload(wb);
+            }
             applied.structure = true;
-            let active = wb.sheets.get(wb.active_sheet()).map(|s| (s.uid.get(), wb.active_sheet()));
-            let by_id: HashMap<String, Arc<Sheet>> = wb.sheets.iter().filter_map(|s| Some((self.id_of(s)?.clone(), s.clone()))).collect();
-            let ids = sheet_ids(&doc);
-            let names = display_names(&ids.iter().map(|id| sheet_name(&doc, id)).collect::<Vec<_>>());
-            let mut sheets = Vec::with_capacity(ids.len());
-            for (id, name) in ids.iter().zip(names) {
-                let sheet = match by_id.get(id) {
-                    Some(s) if s.name == name => s.clone(),
-                    Some(s) => Arc::new(Sheet { name, ..(**s).clone() }),
-                    None => {
-                        let sheet = read_sheet(&doc, id, &Sheet::new(name), &mut wb.styles, &mut self.styles);
-                        self.ids.insert(sheet.uid.get(), id.clone());
-                        loaded.insert(id.clone());
-                        Arc::new(sheet)
-                    }
-                };
-                sheets.push(sheet);
-            }
-            if sheets.is_empty() {
-                let placeholder = wb.sheets.iter().find(|s| self.id_of(s).is_none()).cloned();
-                sheets.push(placeholder.unwrap_or_else(|| Arc::new(Sheet::new("Sheet1"))));
-            }
-            wb.sheets = sheets;
-            let at = active.map_or(0, |(uid, i)| wb.sheets.iter().position(|s| s.uid.get() == uid).unwrap_or(i.min(wb.sheets.len() - 1)));
-            wb.set_active_sheet(at);
+            self.apply_sheet_list(&doc, wb, &mut loaded);
         }
+        let Some(moved) = self.apply_lines(&doc, wb, inbox, &loaded, structural, &mut applied) else {
+            return self.reload(wb);
+        };
+        if inbox.sheets || renamed || !moved.is_empty() {
+            applied.redecoded = self.redecode(&doc, &before, wb, &moved);
+        }
+        let read_whole: HashSet<&String> = loaded.iter().chain(moved.keys()).collect();
         for (id, keys) in &inbox.sheet_keys {
             let rest: Vec<&str> = SHEET_REST.iter().copied().filter(|k| keys.contains(*k)).collect();
-            if rest.is_empty() || loaded.contains(id) {
+            if rest.is_empty() || read_whole.contains(id) {
                 continue;
             }
-            let Some(si) = wb.sheets.iter().position(|s| self.id_of(s) == Some(id)) else { continue };
+            let Some(si) = self.index_of(wb, id) else { continue };
             let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
-            let styles_map = doc.get_map(schema::STYLES);
-            let cache = &mut self.styles;
-            let sheet = fields::sheet_from(&wb.sheets[si], &rest, &crdt, &mut wb.styles, |key| cache.style(key, || map_string(&styles_map, key)));
-            wb.sheets[si] = Arc::new(sheet);
+            wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &rest, &crdt));
             applied.structure = true;
         }
         let keys: Vec<&str> = WORKBOOK_REST.iter().copied().filter(|k| inbox.workbook.contains(*k)).collect();
@@ -429,20 +563,27 @@ impl Replica {
             applied.structure = true;
             applied.macros = keys.contains(&"macros");
         }
+        for ((id, rows), keys) in &inbox.formats {
+            if !read_whole.contains(id) {
+                applied.structure |= self.apply_formats(&doc, wb, id, *rows, keys);
+            }
+        }
+        let names = sheet_names(&self.ids, wb);
+        let book = book(&names, |id| self.lines.get(id));
         let styles_map = doc.get_map(schema::STYLES);
         let mut interned: HashMap<String, StyleId> = HashMap::new();
-        for ((id, block), keys) in &inbox.cells {
+        for ((id, tile), keys) in &inbox.cells {
             if loaded.contains(id) {
                 continue;
             }
-            let Some(si) = wb.sheets.iter().position(|s| self.id_of(s) == Some(id)) else { continue };
-            let map = doc.get_map(&*schema::cells_root(id, *block));
+            let (Some(si), Some(host)) = (self.index_of(wb, id), book.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
+            let map = doc.get_map(&*schema::cells_root(id, *tile));
             let sheet = Arc::make_mut(&mut wb.sheets[si]);
             for key in keys {
-                let Some(at) = schema::parse_cell_key(key).filter(|at| schema::block_of(at.row) == *block) else { continue };
+                let Some(at) = located(host, key, *tile) else { continue };
                 let cell = map_string(&map, key).and_then(|text| {
                     let cache = &mut self.styles;
-                    cell_from(&text, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)))
+                    cell_from(&text, Some(host), &book, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)))
                 });
                 match cell {
                     Some(cell) => sheet.cells.set(at, cell),
@@ -456,28 +597,246 @@ impl Replica {
         applied
     }
 
+    /// Takes the line formats `keys` of one axis of sheet `id` into `wb`; returns whether it has
+    /// the sheet.
+    fn apply_formats(&mut self, doc: &LoroDoc, wb: &mut Workbook, id: &str, rows: bool, keys: &BTreeSet<String>) -> bool {
+        let (Some(si), Some(lines)) = (self.index_of(wb, id), self.lines.get(id)) else { return false };
+        let axis = lines.axis(rows);
+        let map = doc.get_map(&*schema::format_root(id, rows));
+        let styles_map = doc.get_map(schema::STYLES);
+        let sheet = Arc::make_mut(&mut wb.sheets[si]);
+        for key in keys {
+            let Some(i) = Line::parse(key).and_then(|l| axis.index_of(&l)) else { continue };
+            let cache = &mut self.styles;
+            let info = map_string(&map, key).and_then(|t| fields::line_from(&t, &mut wb.styles, |k| cache.style(k, || map_string(&styles_map, k))));
+            let target = if rows { &mut sheet.rows } else { &mut sheet.cols };
+            match info {
+                Some(info) => target.insert(i, info),
+                None => target.remove(&i),
+            };
+        }
+        true
+    }
+
+    /// Whether the room lists again a sheet it had deleted (an undone delete): formulas elsewhere
+    /// that name it by id read again as references to it, and only reading the whole document finds
+    /// them. A sheet new to the room comes with its name in the same update; one this replica had
+    /// is known by its lines.
+    fn sheet_returned(&self, doc: &LoroDoc, wb: &Workbook, inbox: &Inbox) -> bool {
+        let here: HashSet<&String> = wb.sheets.iter().filter_map(|s| self.ids.get(&s.uid.get())).collect();
+        let named = |id: &String| inbox.sheet_keys.get(id).is_some_and(|keys| keys.contains(NAME_KEY));
+        sheet_ids(doc).iter().any(|id| !here.contains(id) && (self.lines.contains_key(id) || !named(id)))
+    }
+
+    /// Takes the room's sheet list and names into `wb`, reading the sheets it doesn't have yet.
+    fn apply_sheet_list(&mut self, doc: &LoroDoc, wb: &mut Workbook, loaded: &mut HashSet<String>) {
+        let active = wb.sheets.get(wb.active_sheet()).map(|s| (s.uid.get(), wb.active_sheet()));
+        let by_id: HashMap<String, Arc<Sheet>> = wb.sheets.iter().filter_map(|s| Some((self.ids.get(&s.uid.get())?.clone(), s.clone()))).collect();
+        let names = room_names(doc);
+        for (id, _) in &names {
+            if !by_id.contains_key(id) {
+                self.lines.insert(id.clone(), Lines::read(doc, id));
+            }
+        }
+        let book = book(&names, |id| self.lines.get(id));
+        let mut sheets = Vec::with_capacity(names.len());
+        for (id, name) in &names {
+            let sheet = match by_id.get(id) {
+                Some(s) if s.name == *name => s.clone(),
+                Some(s) => Arc::new(Sheet { name: name.clone(), ..(**s).clone() }),
+                None => {
+                    let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
+                    let sheet = read_sheet(doc, host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
+                    self.ids.insert(sheet.uid.get(), id.clone());
+                    loaded.insert(id.clone());
+                    Arc::new(sheet)
+                }
+            };
+            sheets.push(sheet);
+        }
+        if sheets.is_empty() {
+            let placeholder = wb.sheets.iter().find(|s| !self.ids.contains_key(&s.uid.get())).cloned();
+            sheets.push(placeholder.unwrap_or_else(|| Arc::new(Sheet::new("Sheet1"))));
+        }
+        wb.sheets = sheets;
+        let at = active.map_or(0, |(uid, i)| wb.sheets.iter().position(|s| s.uid.get() == uid).unwrap_or(i.min(wb.sheets.len() - 1)));
+        wb.set_active_sheet(at);
+    }
+
+    /// Makes the rows and columns other replicas inserted or deleted with `structural`, then reads
+    /// again what positions alone don't carry: each such sheet's other fields and line formats, and
+    /// the cells of lines that came back. Returns those sheets with their lines before; `None` when
+    /// the engine refused an edit.
+    fn apply_lines(
+        &mut self,
+        doc: &LoroDoc,
+        wb: &mut Workbook,
+        inbox: &Inbox,
+        loaded: &HashSet<String>,
+        mut structural: impl FnMut(&mut Workbook, usize, &[Edit]) -> bool,
+        applied: &mut Applied,
+    ) -> Option<Moved> {
+        let mut moved: Moved = HashMap::new();
+        for id in inbox.axes.iter().filter(|id| !loaded.contains(*id)) {
+            let new = Lines::read(doc, id);
+            let old = self.lines.insert(id.clone(), new.clone()).unwrap_or_else(Lines::plain);
+            let mut edits = old.rows.edits_to(&new.rows, EditAxis::Rows);
+            edits.extend(old.cols.edits_to(&new.cols, EditAxis::Cols));
+            if !edits.is_empty() && self.index_of(wb, id).is_some() {
+                moved.insert(id.clone(), (old, edits));
+            }
+        }
+        if moved.is_empty() {
+            return Some(moved);
+        }
+        applied.structure = true;
+        let before = wb.clone();
+        for (si, sheet) in before.sheets.iter().enumerate() {
+            let Some((_, edits)) = self.ids.get(&sheet.uid.get()).and_then(|id| moved.get(id)) else { continue };
+            if !structural(wb, si, edits) {
+                return None;
+            }
+            applied.edits.push((si, edits.clone()));
+        }
+        let names = sheet_names(&self.ids, wb);
+        let book_now = book(&names, |id| self.lines.get(id));
+        for (id, (old, _)) in &moved {
+            let (Some(si), Some(host)) = (self.index_of(wb, id), book_now.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
+            let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
+            let mut sheet = fields::sheet_from(&wb.sheets[si], SHEET_REST, &crdt);
+            sheet.rows = read_formats(doc, id, true, host.rows, &mut wb.styles, &mut self.styles);
+            sheet.cols = read_formats(doc, id, false, host.cols, &mut wb.styles, &mut self.styles);
+            let back = (host.rows.returned(&old.rows), host.cols.returned(&old.cols));
+            if !back.0.is_empty() || !back.1.is_empty() {
+                read_returned(doc, host, &book_now, back, &mut sheet, (&mut wb.styles, &mut self.styles));
+            }
+            wb.sheets[si] = Arc::new(sheet);
+        }
+        Some(moved)
+    }
+
+    /// Reads again from the document every formula cell whose text the apply may have changed:
+    /// those the engine's edits rewrote, and those whose references name sheets or lines other
+    /// replicas renamed, deleted or moved (`before`: the model and its sheet names before). The
+    /// document's form is what counts; the engine's rewrite stands where they agree. Returns how
+    /// many cells the document changed.
+    fn redecode(&mut self, doc: &LoroDoc, (was, old_names): &(Workbook, Vec<(String, String)>), wb: &mut Workbook, moved: &Moved) -> usize {
+        let names = sheet_names(&self.ids, wb);
+        let lines = &self.lines;
+        let old = book(old_names, |id| moved.get(id).map(|(l, _)| l).or_else(|| lines.get(id)));
+        let now = book(&names, |id| lines.get(id));
+        let mut stale: Vec<(usize, CellRef)> = Vec::new();
+        for sheet in &was.sheets {
+            let Some(id) = self.ids.get(&sheet.uid.get()) else { continue };
+            let Some(si) = wb.sheets.iter().position(|s| s.uid.get() == sheet.uid.get()) else { continue };
+            let (Some(host_old), Some(host_now)) = (old.sheets.iter().find(|s| s.id == id.as_str()), now.sheets.iter().find(|s| s.id == id.as_str()))
+            else {
+                continue;
+            };
+            let edits: &[Edit] = moved.get(id).map_or(&[], |(_, e)| e);
+            for (q, cell) in sheet.cells.iter() {
+                let (Some(f), Some(at)) = (cell.formula.as_deref(), forward(q, edits)) else { continue };
+                let after = wb.sheets[si].cells.get(at).and_then(|c| c.formula.as_deref()).map(|f| f.text.as_str());
+                let reads = || {
+                    f.with_expr(|e| formula::encode(&f.text, Some(e), host_old, &old))
+                        .flatten()
+                        .and_then(|form| formula::decode(&form, host_now, &now))
+                };
+                if after != Some(f.text.as_str()) || reads().is_some_and(|text| Some(text.as_str()) != after) {
+                    stale.push((si, at));
+                }
+            }
+        }
+        let styles_map = doc.get_map(schema::STYLES);
+        let mut interned: HashMap<String, StyleId> = HashMap::new();
+        let mut changed = 0;
+        for (si, at) in stale {
+            let Some(host) = self.ids.get(&wb.sheets[si].uid.get()).and_then(|id| now.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
+            let (Some(row), Some(col)) = (host.rows.line_at(at.row), host.cols.line_at(at.col)) else { continue };
+            let tile = schema::tile_of((host.rows.root(&row), host.cols.root(&col)));
+            let text = map_string(&doc.get_map(&*schema::cells_root(host.id, tile)), &schema::cell_key(&row, &col));
+            let cache = &mut self.styles;
+            let cell =
+                text.and_then(|t| cell_from(&t, Some(host), &now, &mut wb.styles, &mut interned, |k| cache.style(k, || map_string(&styles_map, k))));
+            let sheet = Arc::make_mut(&mut wb.sheets[si]);
+            if sheet.cells.get(at) == cell.as_ref() {
+                continue;
+            }
+            changed += 1;
+            match cell {
+                Some(cell) => sheet.cells.set(at, cell),
+                None => {
+                    sheet.cells.remove(at);
+                }
+            }
+        }
+        changed
+    }
+
     /// A new id for `sheet`, which the document doesn't hold yet. A sheet that comes back into the
     /// model (a restore) gets a new id too: its old one may have been deleted with its cells kept.
     fn mint_id(&mut self, sheet: &Sheet) -> String {
         let id = format!("{:x}.{}", self.link.peer(), self.next_sheet);
         self.next_sheet += 1;
         self.ids.insert(sheet.uid.get(), id.clone());
+        self.lines.insert(id.clone(), Lines::plain());
         id
     }
 
-    fn ensure_styles(&mut self, styles_map: &LoroMap) -> Result<(), Error> {
-        for named in self.styles.take_new() {
-            if self.written_styles.insert(named.key.clone()) && styles_map.get(&named.key).is_none() {
-                loro(styles_map.insert(&named.key, named.json))?;
+    /// Writes the lines `edits` insert and delete. The records of inserted lines go in a commit of
+    /// their own, which undo leaves alone; the marks that show or delete lines go in the flush's
+    /// commit, so an undo of it hides and brings back the same lines. Returns the line edits by
+    /// sheet uid.
+    fn write_lines(&mut self, doc: &LoroDoc, new: &Workbook, edits: &[(u64, Edit)]) -> Result<HashMap<u64, Vec<Edit>>, Error> {
+        let kept: HashSet<u64> = new.sheets.iter().map(|s| s.uid.get()).collect();
+        let peer = self.link.peer();
+        let mut by_sheet: HashMap<u64, Vec<Edit>> = HashMap::new();
+        let mut marks: Vec<(String, bool, Line, bool)> = Vec::new();
+        for (uid, e) in edits {
+            let Some((rows, at, count, insert)) = line_edit(e) else { continue };
+            let Some(id) = self.ids.get(uid).filter(|_| kept.contains(uid)).cloned() else { continue };
+            by_sheet.entry(*uid).or_default().push(e.clone());
+            let lines = self.lines.entry(id.clone()).or_insert_with(Lines::plain);
+            let axis = if rows { &mut lines.rows } else { &mut lines.cols };
+            if insert {
+                let next = &mut self.next_line;
+                let plan = axis.plan_insert(at, count, || {
+                    *next += 1;
+                    format!("{peer:x}.{}", *next).into()
+                });
+                let maps = axis::Maps::of(doc, &id, rows);
+                for (line, record) in plan {
+                    loro(maps.records.insert(&line, record.text()))?;
+                    axis.add_record(line.clone(), record);
+                    axis.set_shown(line.clone(), true);
+                    marks.push((id.clone(), rows, Line::New(line), true));
+                }
+            } else {
+                for line in axis.lines(at, count) {
+                    axis.set_deleted(line.clone(), true);
+                    marks.push((id.clone(), rows, line, false));
+                }
             }
+            axis.rebuild();
         }
-        Ok(())
+        if marks.is_empty() {
+            return Ok(by_sheet);
+        }
+        doc.set_next_commit_origin(AXIS_ORIGIN);
+        doc.commit();
+        for (id, rows, line, shown) in marks {
+            let maps = axis::Maps::of(doc, &id, rows);
+            let map = if shown { &maps.shown } else { &maps.deleted };
+            loro(map.insert(&line.key(), true))?;
+        }
+        Ok(by_sheet)
     }
 
     /// Writes what `new` changed since `old`; returns whether a sheet was added, deleted, moved or
     /// renamed.
-    fn write(&mut self, old: &Workbook, new: &Workbook, full: bool) -> Result<bool, Error> {
+    fn write(&mut self, old: &Workbook, new: &Workbook, edits: &[(u64, Edit)], full: bool) -> Result<bool, Error> {
         let doc = self.link.doc.clone();
+        let edits = self.write_lines(&doc, new, edits)?;
         let normal = new.styles.get(StyleId::DEFAULT);
         if full || normal != old.styles.get(StyleId::DEFAULT) {
             loro(doc.get_map(schema::META).insert(NORMAL_KEY, styles::json(normal)))?;
@@ -486,16 +845,18 @@ impl Replica {
         if !keys.is_empty() {
             put(&doc.get_map(schema::WORKBOOK), &keys, &fields::workbook_json(new))?;
         }
-        let names = self.write_sheets(&doc, old, new)?;
+        let names = self.write_sheets(&doc, old, new, &edits)?;
         doc.set_next_commit_origin(LOCAL_ORIGIN);
         doc.commit();
         Ok(names)
     }
 
-    /// Writes the sheets `new` changed since `old`. The document may already hold imports the
-    /// model hasn't taken, so only what this replica did is written: a sheet another replica
-    /// deleted stays deleted, and a sheet keeps its place in the list unless this replica moved it.
-    fn write_sheets(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook) -> Result<bool, Error> {
+    /// Writes the sheet list as `new` changed it since `old`, minting ids for new sheets. The
+    /// document may already hold imports the model hasn't taken, so only what this replica did is
+    /// written: a sheet another replica deleted stays deleted, and a sheet keeps its place in the
+    /// list unless this replica moved it. Returns the sheets written whole and whether the list or
+    /// a name changed.
+    fn write_sheet_list(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook) -> Result<(HashSet<u64>, bool), Error> {
         let old_by_uid: HashMap<u64, &Arc<Sheet>> = old.sheets.iter().map(|s| (s.uid.get(), s)).collect();
         let new_uids: HashSet<u64> = new.sheets.iter().map(|s| s.uid.get()).collect();
         let list = doc.get_movable_list(schema::SHEETS);
@@ -503,7 +864,7 @@ impl Replica {
         let mut names = false;
         for sheet in &old.sheets {
             if !new_uids.contains(&sheet.uid.get())
-                && let Some(id) = self.id_of(sheet)
+                && let Some(id) = self.ids.get(&sheet.uid.get())
                 && let Some(at) = current.iter().position(|x| x == id)
             {
                 loro(list.delete(at, 1))?;
@@ -514,23 +875,23 @@ impl Replica {
         let old_order: Vec<u64> = old.sheets.iter().map(|s| s.uid.get()).filter(|u| new_uids.contains(u)).collect();
         let new_order: Vec<u64> = new.sheets.iter().map(|s| s.uid.get()).filter(|u| old_by_uid.contains_key(u)).collect();
         let stayed = longest_common(&old_order, &new_order);
-        let styles_map = doc.get_map(schema::STYLES);
-        let unwritten = |s: &Arc<Sheet>| self.id_of(s).is_none() && old_by_uid.get(&s.uid.get()).is_some_and(|o| Arc::ptr_eq(o, s));
+        let unwritten = |s: &Arc<Sheet>| !self.ids.contains_key(&s.uid.get()) && old_by_uid.get(&s.uid.get()).is_some_and(|o| Arc::ptr_eq(o, s));
         let only_placeholders = new.sheets.iter().all(unwritten);
+        let mut fresh: HashSet<u64> = HashSet::new();
         let mut prev: Option<String> = None;
         for sheet in &new.sheets {
-            let before = old_by_uid.get(&sheet.uid.get()).copied();
-            let known = before.and_then(|_| self.id_of(sheet).cloned());
-            if known.is_none() && only_placeholders {
-                continue;
-            }
-            let (id, before) = match known {
-                Some(id) => (id, before),
-                None => (self.mint_id(sheet), None),
+            let known = old_by_uid.contains_key(&sheet.uid.get()).then(|| self.ids.get(&sheet.uid.get()).cloned()).flatten();
+            let id = match known {
+                Some(id) => id,
+                None if only_placeholders => continue,
+                None => {
+                    fresh.insert(sheet.uid.get());
+                    self.mint_id(sheet)
+                }
             };
             let target = prev.as_ref().and_then(|p| current.iter().position(|x| x == p)).map_or(0, |p| p + 1);
             match current.iter().position(|x| *x == id) {
-                None if before.is_none() => {
+                None if fresh.contains(&sheet.uid.get()) => {
                     loro(list.insert(target, id.as_str()))?;
                     current.insert(target, id.clone());
                     names = true;
@@ -545,12 +906,31 @@ impl Replica {
                 _ => {}
             }
             if current.contains(&id) {
-                prev = Some(id.clone());
+                prev = Some(id);
             }
+        }
+        Ok((fresh, names))
+    }
+
+    /// Writes the sheets `new` changed since `old`: the list, then each sheet's name, fields, line
+    /// formats and cells. A cell or line format is written where the document holds other than
+    /// `new` gives: the document may hold imports the model hasn't taken, and a formula's form there
+    /// may have been written with other sheet names than this replica has.
+    fn write_sheets(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, edits: &HashMap<u64, Vec<Edit>>) -> Result<bool, Error> {
+        let (fresh, mut names) = self.write_sheet_list(doc, old, new)?;
+        let old_by_uid: HashMap<u64, &Arc<Sheet>> = old.sheets.iter().map(|s| (s.uid.get(), s)).collect();
+        let new_names = sheet_names(&self.ids, new);
+        let lines = &self.lines;
+        let book = book(&new_names, |id| lines.get(id));
+        let styles_map = doc.get_map(schema::STYLES);
+        let empty = Sheet::new("");
+        for sheet in &new.sheets {
+            let Some(id) = self.ids.get(&sheet.uid.get()) else { continue };
+            let before = if fresh.contains(&sheet.uid.get()) { None } else { old_by_uid.get(&sheet.uid.get()).copied() };
             if before.is_some_and(|o| Arc::ptr_eq(o, sheet)) {
                 continue;
             }
-            let meta = doc.get_map(&*schema::sheet_root(&id));
+            let meta = doc.get_map(&*schema::sheet_root(id));
             if before.is_none_or(|o| o.name != sheet.name) {
                 loro(meta.insert(NAME_KEY, sheet.name.as_str()))?;
                 names = true;
@@ -560,43 +940,177 @@ impl Replica {
                 None => SHEET_REST.to_vec(),
             };
             if !keys.is_empty() {
-                put(&meta, &keys, &fields::sheet_json(sheet, &new.styles, &mut self.styles))?;
+                put(&meta, &keys, &fields::sheet_json(sheet))?;
             }
-            let changed = match before {
-                Some(o) => sheet.cells.diff(&o.cells),
-                None => sheet.cells.iter().map(|(at, _)| at).collect(),
-            };
-            let blocks = doc.get_map(&*schema::blocks_root(&id));
-            let mut maps: HashMap<u32, LoroMap> = HashMap::new();
-            for at in changed {
-                let now = sheet.cells.get(at).map(|c| encode(c, self.styles.name(&new.styles, c.style).as_ref().map(|n| n.key.as_str())));
-                let was =
-                    before.and_then(|o| o.cells.get(at)).map(|c| encode(c, self.styles.name(&old.styles, c.style).as_ref().map(|n| n.key.as_str())));
-                if now == was {
-                    continue;
-                }
-                let block = schema::block_of(at.row);
-                let map = match maps.get(&block) {
-                    Some(m) => m.clone(),
-                    None => {
-                        if blocks.get(&block.to_string()).is_none() {
-                            loro(blocks.insert(&block.to_string(), true))?;
-                        }
-                        let m = doc.get_map(&*schema::cells_root(&id, block));
-                        maps.insert(block, m.clone());
-                        m
-                    }
-                };
-                let key = schema::cell_key(at);
-                match now {
-                    Some(text) => loro(map.insert(&key, text))?,
-                    None => loro(map.delete(&key))?,
+            let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
+            let o = before.map_or(&empty, |o| &**o);
+            let flush = Flush { doc, host, book: &book, table: &new.styles, edits: edits.get(&sheet.uid.get()).map_or(&[], Vec::as_slice) };
+            for rows in [true, false] {
+                let (a, b) = if rows { (&o.rows, &sheet.rows) } else { (&o.cols, &sheet.cols) };
+                if a != b || !flush.edits.is_empty() {
+                    flush.formats(rows, a, b, &mut self.styles)?;
                 }
             }
-            self.ensure_styles(&styles_map)?;
+            flush.cells(o, sheet, &mut self.styles)?;
+            for named in self.styles.take_new() {
+                if self.written_styles.insert(named.key.clone()) && styles_map.get(&named.key).is_none() {
+                    loro(styles_map.insert(&named.key, named.json))?;
+                }
+            }
         }
         Ok(names)
     }
+}
+
+/// A flush of one sheet: its lines now, the workbook's, its styles, and the line edits made on it.
+struct Flush<'a> {
+    doc: &'a LoroDoc,
+    host: &'a SheetLines<'a>,
+    book: &'a Book<'a>,
+    table: &'a StyleTable,
+    edits: &'a [Edit],
+}
+
+impl Flush<'_> {
+    /// Writes the cells that changed since `old`. With no line edits the store's own diff gives
+    /// them; otherwise every cell is checked but one that only moved, which keeps its key.
+    fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles) -> Result<(), Error> {
+        let id = self.host.id;
+        let mut w = Writer { doc: self.doc, id, tiles: self.doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new() };
+        let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
+        if self.edits.is_empty() {
+            for at in new.cells.diff(&old.cells) {
+                w.put(self.host, at, new.cells.get(at).map(&mut text))?;
+            }
+            return Ok(());
+        }
+        for (at, cell) in new.cells.iter() {
+            let prior = backward(at, self.edits).and_then(|p| old.cells.get(p));
+            if !prior.is_some_and(|p| p == cell && cell.formula.is_none()) {
+                w.put(self.host, at, Some(text(cell)))?;
+            }
+        }
+        for (q, _) in old.cells.iter() {
+            if let Some(at) = forward(q, self.edits)
+                && new.cells.get(at).is_none()
+            {
+                w.put(self.host, at, None)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the line formats of one axis that changed from `old` to `new`, by line. After line
+    /// edits every format is checked, and a line deleted keeps its format in the document for an
+    /// undo to bring back.
+    fn formats(&self, rows: bool, old: &BTreeMap<u32, LineInfo>, new: &BTreeMap<u32, LineInfo>, styles: &mut Styles) -> Result<(), Error> {
+        let axis = if rows { self.host.rows } else { self.host.cols };
+        let map = self.doc.get_map(&*schema::format_root(self.host.id, rows));
+        let put = |key: String, text: Option<String>| -> Result<(), Error> {
+            if map_string(&map, &key) == text {
+                return Ok(());
+            }
+            match text {
+                Some(text) => loro(map.insert(&key, text)),
+                None => loro(map.delete(&key)),
+            }
+        };
+        if self.edits.is_empty() {
+            let indexes: BTreeSet<u32> = old.keys().chain(new.keys()).copied().collect();
+            for i in indexes.into_iter().filter(|i| old.get(i) != new.get(i)) {
+                if let Some(line) = axis.line_at(i) {
+                    put(line.key(), new.get(&i).map(|info| fields::line_json(info, self.table, styles)))?;
+                }
+            }
+            return Ok(());
+        }
+        let mut kept: HashSet<String> = HashSet::new();
+        for (i, info) in new {
+            if let Some(line) = axis.line_at(*i) {
+                kept.insert(line.key());
+                put(line.key(), Some(fields::line_json(info, self.table, styles)))?;
+            }
+        }
+        for key in map.keys() {
+            if !kept.contains(&*key) && Line::parse(&key).is_some_and(|l| axis.index_of(&l).is_some()) {
+                put(key.to_string(), None)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reads into `sheet` the cells of the lines that came back to it (`back`: rows, columns), from the
+/// tiles they can be in.
+fn read_returned(
+    doc: &LoroDoc,
+    host: &SheetLines<'_>,
+    book: &Book<'_>,
+    back: (Vec<Line>, Vec<Line>),
+    sheet: &mut Sheet,
+    styles: (&mut StyleTable, &mut Styles),
+) {
+    let rows: HashSet<Line> = back.0.into_iter().collect();
+    let cols: HashSet<Line> = back.1.into_iter().collect();
+    let tile_rows: HashSet<u32> = rows.iter().map(|l| schema::tile_of((host.rows.root(l), 0)).0).collect();
+    let tile_cols: HashSet<u32> = cols.iter().map(|l| schema::tile_of((0, host.cols.root(l))).1).collect();
+    let tiles: Vec<(u32, u32)> = tiles_of(doc, host.id).into_iter().filter(|t| tile_rows.contains(&t.0) || tile_cols.contains(&t.1)).collect();
+    let cells = &mut sheet.cells;
+    read_cells(
+        doc,
+        host,
+        book,
+        &tiles,
+        styles,
+        |r, c| rows.contains(r) || cols.contains(c),
+        |at, cell| match cell {
+            Some(cell) => cells.set(at, cell),
+            None => {
+                cells.remove(at);
+            }
+        },
+    );
+}
+
+/// Where a flush puts one sheet's cells: its tiles, each map got once.
+struct Writer<'a> {
+    doc: &'a LoroDoc,
+    id: &'a str,
+    tiles: LoroMap,
+    maps: HashMap<(u32, u32), LoroMap>,
+}
+
+impl Writer<'_> {
+    fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, text: Option<String>) -> Result<(), Error> {
+        let (Some(row), Some(col)) = (lines.rows.line_at(at.row), lines.cols.line_at(at.col)) else { return Ok(()) };
+        let (key, tile) = (schema::cell_key(&row, &col), schema::tile_of((lines.rows.root(&row), lines.cols.root(&col))));
+        let map = match self.maps.get(&tile) {
+            Some(m) => m.clone(),
+            None => {
+                let name = schema::tile_key(tile);
+                if self.tiles.get(&name).is_none() {
+                    loro(self.tiles.insert(&name, true))?;
+                }
+                let m = self.doc.get_map(&*schema::cells_root(self.id, tile));
+                self.maps.insert(tile, m.clone());
+                m
+            }
+        };
+        if map_string(&map, &key) == text {
+            return Ok(());
+        }
+        match text {
+            Some(text) => loro(map.insert(&key, text)),
+            None => loro(map.delete(&key)),
+        }
+    }
+}
+
+/// The room's sheets, (id, name) in tab order.
+fn room_names(doc: &LoroDoc) -> Vec<(String, String)> {
+    let ids = sheet_ids(doc);
+    let names = display_names(&ids.iter().map(|id| sheet_name(doc, id)).collect::<Vec<_>>());
+    ids.into_iter().zip(names).collect()
 }
 
 /// The items of `a` in the longest run, in order but not necessarily adjacent, that `b` has too:
@@ -705,8 +1219,15 @@ pub(crate) fn display_names(raw: &[Option<String>]) -> Vec<String> {
         .collect()
 }
 
-fn cell_from(text: &str, table: &mut StyleTable, interned: &mut HashMap<String, StyleId>, style: impl FnOnce(&str) -> Option<Style>) -> Option<Cell> {
-    let d = decode(text)?;
+fn cell_from(
+    text: &str,
+    host: Option<&SheetLines<'_>>,
+    book: &Book<'_>,
+    table: &mut StyleTable,
+    interned: &mut HashMap<String, StyleId>,
+    style: impl FnOnce(&str) -> Option<Style>,
+) -> Option<Cell> {
+    let d = cells::decode(text, |form| formula::decode(form, host?, book))?;
     let style = match d.style {
         None => StyleId::DEFAULT,
         Some(key) => match interned.get(&key) {
@@ -722,22 +1243,81 @@ fn cell_from(text: &str, table: &mut StyleTable, interned: &mut HashMap<String, 
     (!cell.is_blank()).then_some(cell)
 }
 
-fn read_sheet(doc: &LoroDoc, id: &str, base: &Sheet, table: &mut StyleTable, cache: &mut Styles) -> Sheet {
+/// Where the cell keyed `key` in `tile` shows; `None` when one of its lines doesn't, or the key
+/// belongs in another tile.
+fn located(host: &SheetLines<'_>, key: &str, tile: (u32, u32)) -> Option<CellRef> {
+    let (row, col) = schema::parse_cell_key(key)?;
+    if schema::tile_of((host.rows.root(&row), host.cols.root(&col))) != tile {
+        return None;
+    }
+    Some(CellRef::new(host.rows.index_of(&row)?, host.cols.index_of(&col)?))
+}
+
+fn read_formats(doc: &LoroDoc, id: &str, rows: bool, axis: &Axis, table: &mut StyleTable, cache: &mut Styles) -> BTreeMap<u32, LineInfo> {
     let styles_map = doc.get_map(schema::STYLES);
-    let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
-    let mut sheet = fields::sheet_from(base, SHEET_REST, &crdt, table, |key| cache.style(key, || map_string(&styles_map, key)));
+    let mut out = BTreeMap::new();
+    doc.get_map(&*schema::format_root(id, rows)).for_each(|key, value| {
+        let (Some(i), ValueOrContainer::Value(LoroValue::String(text))) = (Line::parse(key).and_then(|l| axis.index_of(&l)), value) else {
+            return;
+        };
+        if let Some(info) = fields::line_from(&text, table, |k| cache.style(k, || map_string(&styles_map, k))) {
+            out.insert(i, info);
+        }
+    });
+    out
+}
+
+/// Reads the cells of `tiles` on sheet `host` that `wanted` picks by their lines, at the places
+/// those lines have now, and hands each to `put` (`None` for one that doesn't read).
+fn read_cells(
+    doc: &LoroDoc,
+    host: &SheetLines<'_>,
+    book: &Book<'_>,
+    tiles: &[(u32, u32)],
+    (table, cache): (&mut StyleTable, &mut Styles),
+    mut wanted: impl FnMut(&Line, &Line) -> bool,
+    mut put: impl FnMut(CellRef, Option<Cell>),
+) {
+    let styles_map = doc.get_map(schema::STYLES);
     let mut interned: HashMap<String, StyleId> = HashMap::new();
-    let mut blocks: Vec<u32> = doc.get_map(&*schema::blocks_root(id)).keys().filter_map(|k| k.parse().ok()).collect();
-    blocks.sort_unstable();
-    for block in blocks {
-        doc.get_map(&*schema::cells_root(id, block)).for_each(|key, value| {
-            let Some(at) = schema::parse_cell_key(key).filter(|at| schema::block_of(at.row) == block) else { return };
-            let ValueOrContainer::Value(LoroValue::String(text)) = value else { return };
-            if let Some(cell) = cell_from(&text, table, &mut interned, |k| cache.style(k, || map_string(&styles_map, k))) {
-                sheet.cells.set(at, cell);
+    for &tile in tiles {
+        doc.get_map(&*schema::cells_root(host.id, tile)).for_each(|key, value| {
+            let Some((row, col)) = schema::parse_cell_key(key) else { return };
+            if !wanted(&row, &col) {
+                return;
             }
+            let (Some(at), ValueOrContainer::Value(LoroValue::String(text))) = (located(host, key, tile), value) else { return };
+            put(at, cell_from(&text, Some(host), book, table, &mut interned, |k| cache.style(k, || map_string(&styles_map, k))));
         });
     }
+}
+
+fn tiles_of(doc: &LoroDoc, id: &str) -> Vec<(u32, u32)> {
+    let mut tiles: Vec<(u32, u32)> = doc.get_map(&*schema::tiles_root(id)).keys().filter_map(|k| schema::parse_tile_key(&k)).collect();
+    tiles.sort_unstable();
+    tiles
+}
+
+/// Sheet `host` as the document has it, over `base`'s identity and view state.
+fn read_sheet(doc: &LoroDoc, host: &SheetLines<'_>, book: &Book<'_>, base: &Sheet, table: &mut StyleTable, cache: &mut Styles) -> Sheet {
+    let crdt = read_fields(&doc.get_map(&*schema::sheet_root(host.id)));
+    let mut sheet = fields::sheet_from(base, SHEET_REST, &crdt);
+    sheet.rows = read_formats(doc, host.id, true, host.rows, table, cache);
+    sheet.cols = read_formats(doc, host.id, false, host.cols, table, cache);
+    let cells = &mut sheet.cells;
+    read_cells(
+        doc,
+        host,
+        book,
+        &tiles_of(doc, host.id),
+        (table, cache),
+        |_, _| true,
+        |at, cell| {
+            if let Some(cell) = cell {
+                cells.set(at, cell);
+            }
+        },
+    );
     sheet
 }
 

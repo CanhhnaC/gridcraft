@@ -50,14 +50,14 @@ impl Peer {
     }
 
     pub fn sync(&mut self, at: &str) {
-        self.replica.flush(&self.model).expect("flush");
+        self.replica.flush(&self.model, &[]).expect("flush");
         if !self.replica.pending() {
             self.check(&format!("{at}: flush"));
             return;
         }
         let version = self.replica.link().doc().oplog_vv();
         let peer = self.replica.link().peer();
-        if let Some(model) = self.replica.apply(&self.model, |_, _| {}).expect("apply") {
+        if let Some(model) = self.replica.apply(&self.model, |_, _, _| false, |_, _| {}).expect("apply") {
             self.model = model;
         }
         assert_eq!(self.replica.link().doc().oplog_vv().get(&peer), version.get(&peer), "{at}: an apply wrote to the document");

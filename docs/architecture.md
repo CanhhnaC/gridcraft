@@ -17,12 +17,12 @@ including tests, 2026-10-10.
 | L1 | `formula` | ~1.7k | Tokenizer, parser (also from another syntax's tokens: `parse_tokens`), AST, printer (A1 and R1C1, or any syntax through a `Dialect` and `print_with`), reference adjustment for copy, fill and structural edits |
 | L1 | `functions` | ~13.4k | The function library: `FnSpec` registry (name, arity, category, scalar args, signature, description) and pure implementations; automatic array lifting |
 | L1 | `math` | ~1.1k | Equations: LaTeX laid out by RaTeX (MIT, pinned) into plain glyph, rule and path data, and LaTeX to Office Math; every entry point capped and panic-guarded |
-| L2 | `model` | ~2.2k | Workbook, sheets, copy-on-write cell store (64-row bands behind `Arc`), interned styles, names, tables, CF, validation, comments, charts, shapes, images, sparklines, print settings (paper names and sizes in `paper`, the one table file formats and print layout read), protection |
+| L2 | `model` | ~2.2k | Workbook, sheets, copy-on-write cell store (64-row bands, and each row in them, behind `Arc`), interned styles, names, tables, CF, validation, comments, charts, shapes, images, sparklines, print settings (paper names and sizes in `paper`, the one table file formats and print layout read), protection |
 | L2 | `calc` | ~2.9k | Evaluator (references, names, tables, LET/LAMBDA, special forms like OFFSET/INDIRECT/SUBTOTAL) and dependency-graph recalculation with dynamic arrays, spills and cycle detection; single-threaded |
 | L2 | `xlsx` | ~10.7k | XLSX read/write (transitional and strict read), CSV/TSV, XLSB and ODS data import, PivotTable caches, DrawingML charts and drawings; byte slices only (WASM-safe); lenient reader that reports warnings |
 | L2 | `pdf` | ~1k | Small PDF 1.7 writer (14 standard fonts, vectors, images) for print and export |
 | L3 | `chart` | ~2.9k | Toolkit-free chart layout to drawing primitives, a rasterizer, sparklines |
-| L4 | `collab` | ~0 | Real-time co-editing: the Loro CRDT document kept beside the workbook (Loro linked; schema to come) |
+| L4 | `collab` | ~3.4k | Real-time co-editing: the Loro CRDT document kept beside the workbook (schema 2: rows and columns ordered by ids of their own, cells in 64 × 32 tiles keyed by those ids, formulas holding references by id), flushed from and applied to the model |
 | L5 | `engine` | ~17.7k | `Session`: open workbooks, selection, history (COW snapshots), clipboard, fill, sort, filter, PivotTables, what-if, print, file I/O (`io.rs`), and the command registry (`cmd/*`, 313 commands) with the Excel ribbon catalog (`catalog.rs`) |
 | L6 | `ui-egui` | ~11.6k | Excel-style UI (title bar, QAT, ribbon, formula bar, virtualised grid, editor, tabs, status bar, dialogs, task panes, chart view) and the control channel |
 | L6 | `mcp` | ~1.4k | MCP server over stdio (hand-written JSON-RPC), headless or bridged to a running app |
@@ -297,3 +297,4 @@ rpm, tarball), FreeBSD, and web (WASM; WebGPU or WebGL2). Release workflows in
 | 2026-10-14 | minor | Document Undo's retained-cell-storage budget and latest-step guarantee |
 | 2026-10-10 | major | Created from the code on main: crates, layers, data flow, agent control, known gaps |
 | 2026-12-21 | trivial | Added L4 `collab` (Loro linked for real-time co-editing; no schema yet) |
+| 2026-12-22 | minor | `collab` schema 2: line ids with their own ordering CRDT, cells in tiles keyed by line ids, line formats per line, formulas with references by id; the cell store keeps each band row behind `Arc` so a keystroke on wide rows copies one row |

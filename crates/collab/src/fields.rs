@@ -2,7 +2,8 @@
 //! here, in patterns and struct literals without `..`, so a field added upstream stops the build
 //! until it is given a place:
 //!
-//! - *mapped*: a sheet's name and cells, the workbook's sheets and styles have containers of their own;
+//! - *mapped*: a sheet's name, cells and row and column formats, the workbook's sheets and styles
+//!   have containers of their own;
 //! - *rest*: synced as the field's JSON under its serde name, last writer wins;
 //! - *view*: this window's view (active sheet, selection, scroll, zoom, view mode, formulas shown),
 //!   never synced;
@@ -11,7 +12,7 @@
 
 use std::sync::Arc;
 
-use gridcraft_model::{CellStore, Sheet, StyleId, StyleTable, Workbook};
+use gridcraft_model::{CellStore, LineInfo, Sheet, StyleTable, Workbook};
 use serde_json::{Map, Value as Json};
 
 use crate::styles::Styles;
@@ -20,8 +21,6 @@ pub(crate) type Fields = Map<String, Json>;
 
 pub(crate) const SHEET_REST: &[&str] = &[
     "cell_pictures",
-    "cols",
-    "rows",
     "default_col_width",
     "default_row_height",
     "merges",
@@ -94,8 +93,8 @@ pub(crate) fn sheet_changes(old: &Sheet, new: &Sheet) -> Vec<&'static str> {
         cell_pictures,
         spill: _,
         spill_ranges: _,
-        cols,
-        rows,
+        cols: _,
+        rows: _,
         default_col_width,
         xlsx_default_col_width: _,
         default_row_height,
@@ -142,8 +141,6 @@ pub(crate) fn sheet_changes(old: &Sheet, new: &Sheet) -> Vec<&'static str> {
     }
     changed!(
         cell_pictures,
-        cols,
-        rows,
         default_col_width,
         default_row_height,
         merges,
@@ -242,26 +239,39 @@ pub(crate) fn workbook_changes(old: &Workbook, new: &Workbook) -> Vec<&'static s
 }
 
 /// The rest fields of a sheet as JSON, keyed by serde name; a field serde leaves out (an empty
-/// list) is absent. A row's or column's style is written by key, as cells name theirs.
-pub(crate) fn sheet_json(sheet: &Sheet, table: &StyleTable, styles: &mut Styles) -> Fields {
-    let mut out = sheet_fields(sheet);
-    for axis in ["cols", "rows"] {
-        if let Some(Json::Object(lines)) = out.get_mut(axis) {
-            for line in lines.values_mut() {
-                if let Some(style) = line.get_mut("style") {
-                    *style = match style.as_u64().and_then(|id| u32::try_from(id).ok()) {
-                        Some(id) => Json::String(styles.name(table, StyleId(id)).map(|n| n.key).unwrap_or_default()),
-                        None => Json::Null,
-                    };
-                }
-            }
-        }
+/// list) is absent.
+pub(crate) fn sheet_json(sheet: &Sheet) -> Fields {
+    sheet_fields(sheet)
+}
+
+/// A row's or column's format as the document keeps it: its style by key, as cells name theirs.
+pub(crate) fn line_json(info: &LineInfo, table: &StyleTable, styles: &mut Styles) -> String {
+    let mut json = serde_json::to_value(info).unwrap_or_default();
+    if let Some(slot) = json.get_mut("style") {
+        *slot = match info.style {
+            Some(id) => Json::String(styles.name(table, id).map(|n| n.key).unwrap_or_default()),
+            None => Json::Null,
+        };
     }
-    out
+    json.to_string()
+}
+
+/// A row's or column's format read back, its style interned into `table`; `None` for text that
+/// isn't one.
+pub(crate) fn line_from(text: &str, table: &mut StyleTable, style: impl FnOnce(&str) -> Option<gridcraft_model::Style>) -> Option<LineInfo> {
+    let mut json: Json = serde_json::from_str(text).ok()?;
+    if let Some(slot) = json.get_mut("style") {
+        *slot = match slot.as_str() {
+            Some("") => Json::from(0),
+            Some(key) => Json::from(style(key).map_or(0, |s| table.intern(s).0)),
+            None => Json::Null,
+        };
+    }
+    serde_json::from_value(json).ok()
 }
 
 fn sheet_object(sheet: &Sheet) -> Fields {
-    object(serde_json::to_value(Sheet { cells: CellStore::new(), ..sheet.clone() }))
+    object(serde_json::to_value(Sheet { cells: CellStore::new(), rows: Default::default(), cols: Default::default(), ..sheet.clone() }))
 }
 
 fn sheet_fields(sheet: &Sheet) -> Fields {
@@ -320,36 +330,12 @@ fn overlay<T: serde::de::DeserializeOwned>(base: Fields, keys: &[&str], crdt: &F
     serde_json::from_value(Json::Object(kept)).ok()
 }
 
-fn intern_line_styles(fields: &mut Fields, table: &mut StyleTable, mut style: impl FnMut(&str) -> Option<gridcraft_model::Style>) {
-    for axis in ["cols", "rows"] {
-        if let Some(Json::Object(lines)) = fields.get_mut(axis) {
-            for line in lines.values_mut() {
-                if let Some(slot) = line.get_mut("style") {
-                    *slot = match slot.as_str() {
-                        Some("") => Json::from(0),
-                        Some(key) => Json::from(style(key).map_or(0, |s| table.intern(s).0)),
-                        None => Json::Null,
-                    };
-                }
-            }
-        }
-    }
-}
-
 /// `base` with the rest fields named in `keys` read from `crdt`; everything else of `base` stays,
 /// its name and cells included.
 #[allow(clippy::cognitive_complexity)] // One exhaustive field list, so a new `Sheet` field stops the build here.
-pub(crate) fn sheet_from(
-    base: &Sheet,
-    keys: &[&str],
-    crdt: &Fields,
-    table: &mut StyleTable,
-    style: impl FnMut(&str) -> Option<gridcraft_model::Style>,
-) -> Sheet {
-    let mut crdt = crdt.clone();
-    intern_line_styles(&mut crdt, table, style);
+pub(crate) fn sheet_from(base: &Sheet, keys: &[&str], crdt: &Fields) -> Sheet {
     let default = sheet_object(&Sheet::new(base.name.clone()));
-    let Some(new) = overlay::<Sheet>(sheet_object(base), keys, &crdt, &default) else { return base.clone() };
+    let Some(new) = overlay::<Sheet>(sheet_object(base), keys, crdt, &default) else { return base.clone() };
     let take = |k: &str| keys.contains(&k);
     macro_rules! pick {
         ($field:ident) => {
@@ -365,8 +351,8 @@ pub(crate) fn sheet_from(
         cell_pictures: pick!(cell_pictures),
         spill: base.spill.clone(),
         spill_ranges: base.spill_ranges.clone(),
-        cols: pick!(cols),
-        rows: pick!(rows),
+        cols: base.cols.clone(),
+        rows: base.rows.clone(),
         default_col_width: pick!(default_col_width),
         xlsx_default_col_width: base.xlsx_default_col_width,
         default_row_height: pick!(default_row_height),

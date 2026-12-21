@@ -164,7 +164,7 @@ impl Session {
         let c = &mut self.collab[ci];
         let d = &mut self.docs[di];
         if d.collab == Mode::Edit {
-            if let Err(e) = c.replica.flush(&d.wb) {
+            if let Err(e) = c.replica.flush(&d.wb, &[]) {
                 let why = e.to_string();
                 c.stopped = Some(why.clone());
                 self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
@@ -184,10 +184,14 @@ impl Session {
         let calc = &mut d.calc;
         let replica = &mut c.replica;
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replica.apply(&before, |wb, applied| {
-                prepare(wb, applied.macros);
-                recalc(calc, wb, applied);
-            })
+            replica.apply(
+                &before,
+                |_, _, _| false,
+                |wb, applied| {
+                    prepare(wb, applied.macros);
+                    recalc(calc, wb, applied);
+                },
+            )
         }));
         match applied {
             Ok(Ok(Some(wb))) => {

@@ -122,7 +122,7 @@ fn the_main_check_catches_a_model_that_left_its_document() {
     a.run("cell.set", json!({"cell": "A1", "input": "1"})).unwrap();
     let doc = a.link.doc();
     let id = doc.get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).unwrap().to_string();
-    doc.get_map(&*format!("cells:{id}:0")).insert("0,0", "n:2").unwrap();
+    doc.get_map(&*format!("cells:{id}:0:0")).insert("0,0", "n:2").unwrap();
     doc.commit();
     a.s.execute("cell.set", json!({"cell": "B1", "input": "x"})).unwrap();
     assert!(a.s.collab_violations.iter().any(|v| v.contains("(0, 0)")), "{:?}", a.s.collab_violations);
@@ -304,9 +304,9 @@ fn hostile_bytes_and_updates_never_panic_the_engine() {
         assert!(a.s.collab_import(a.doc, bytes).is_err());
     }
     let attacks: [fn(&LoroDoc, &str); 6] = [
-        |d, id| d.get_map(&*format!("cells:{id}:0")).insert("0,0", "{\"v\":{\"t\":\"Nope\"}}").map(drop).unwrap(),
-        |d, id| d.get_map(&*format!("cells:{id}:0")).insert("1,1", "=SUM(").map(drop).unwrap(),
-        |d, id| d.get_map(&*format!("cells:{id}:0")).insert_container("2,2", LoroMap::new()).map(drop).unwrap(),
+        |d, id| d.get_map(&*format!("cells:{id}:0:0")).insert("0,0", "{\"v\":{\"t\":\"Nope\"}}").map(drop).unwrap(),
+        |d, id| d.get_map(&*format!("cells:{id}:0:0")).insert("1,1", "=SUM(").map(drop).unwrap(),
+        |d, id| d.get_map(&*format!("cells:{id}:0:0")).insert_container("2,2", LoroMap::new()).map(drop).unwrap(),
         |d, id| d.get_map(&*format!("sheet:{id}")).insert("merges", "[[1]]").map(drop).unwrap(),
         |d, _| d.get_map("workbook").insert("names", "{\"oops\":1}").map(drop).unwrap(),
         |d, _| d.get_movable_list("sheets").push("ghost.9").map(drop).unwrap(),

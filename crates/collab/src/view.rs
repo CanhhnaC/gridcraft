@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use gridcraft_core::{RangeRef, Value};
 use gridcraft_model::{StyleId, Workbook};
 
-use crate::fields::{sheet_json, workbook_json};
+use crate::fields::{line_json, sheet_json, workbook_json};
 use crate::styles::{Styles, json};
 
 #[derive(Debug, PartialEq)]
@@ -21,6 +21,8 @@ pub struct View {
 struct SheetView {
     name: String,
     rest: BTreeMap<String, String>,
+    rows: BTreeMap<u32, String>,
+    cols: BTreeMap<u32, String>,
     cells: BTreeMap<(u32, u32), CellView>,
 }
 
@@ -42,7 +44,9 @@ impl View {
             .iter()
             .map(|sh| SheetView {
                 name: sh.name.clone(),
-                rest: text(sheet_json(sh, &wb.styles, &mut styles)),
+                rest: text(sheet_json(sh)),
+                rows: sh.rows.iter().map(|(i, l)| (*i, line_json(l, &wb.styles, &mut styles))).collect(),
+                cols: sh.cols.iter().map(|(i, l)| (*i, line_json(l, &wb.styles, &mut styles))).collect(),
                 cells: sh
                     .cells
                     .iter()
@@ -77,6 +81,12 @@ impl View {
         }
         for (a, b) in self.sheets.iter().zip(&other.sheets) {
             if let Some(d) = map_difference(&a.name, &a.rest, &b.rest) {
+                return Some(d);
+            }
+            if let Some(d) = map_difference(&format!("{} rows", a.name), &a.rows, &b.rows) {
+                return Some(d);
+            }
+            if let Some(d) = map_difference(&format!("{} columns", a.name), &a.cols, &b.cols) {
                 return Some(d);
             }
             if let Some(d) = map_difference(&a.name, &a.cells, &b.cells) {
