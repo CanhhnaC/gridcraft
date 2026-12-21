@@ -1,11 +1,29 @@
 //! Sessions co-editing one workbook through their replicas, with the main check on: after every
-//! flush and every apply, each session's model equals a model read fresh from its document.
+//! flush and every apply, each session's model equals a model read fresh from its document. The
+//! pictures' bytes go through a store of the test's own, as a room's media store holds them.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, UNDO_OFF};
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{Session, UiRequest};
 use serde_json::{Value as Json, json};
+
+thread_local! {
+    static MEDIA: RefCell<HashMap<String, Arc<Vec<u8>>>> = RefCell::new(HashMap::new());
+}
+
+/// Hands `link` the bytes of every picture in the test's store.
+fn fetch_media(link: &Link) {
+    MEDIA.with(|m| {
+        for (hash, bytes) in m.borrow().iter() {
+            assert!(link.put_media(hash, bytes.to_vec()), "bytes for their hash");
+        }
+    });
+}
 
 pub struct Peer {
     pub s: Session,
@@ -38,6 +56,7 @@ impl Peer {
         s.collab_verify = true;
         let link = Link::new();
         link.import(snapshot).expect("snapshot");
+        fetch_media(&link);
         let i = s.collab_join(link.clone(), "Room").expect("join");
         let doc = s.documents()[i].uid;
         let peer = Peer { s, doc, link };
@@ -55,12 +74,16 @@ impl Peer {
         r
     }
 
+    /// This session's update, its pictures' bytes put in the store first.
     pub fn take(&self) -> Option<Vec<u8>> {
+        let media = self.link.take_media();
+        MEDIA.with(|m| m.borrow_mut().extend(media));
         self.link.take_local()
     }
 
     pub fn receive(&mut self, bytes: &[u8]) {
         self.s.collab_sync();
+        fetch_media(&self.link);
         let own = self.own_ops();
         self.s.collab_import(self.doc, bytes).expect("import");
         assert_eq!(self.own_ops(), own, "an apply wrote to the document");

@@ -12,9 +12,8 @@
 //! The ranges inside a list entry are positions until they are encoded by id; a list entry written
 //! by someone who hadn't seen a row inserted can point at the old place (plan 5.3).
 //!
-//! A text of [`BLOB_MIN`] bytes or more (a picture's bytes) goes to the `blobs` root under a hash
-//! of its content, and the block holds the hash: a picture moved writes its place, not its bytes.
-//! A blob stays in the document once written.
+//! A picture's block holds the hash of its bytes, which travel apart ([`crate::media`]): a picture
+//! moved writes its place, not its bytes.
 //!
 //! What two edits made at once give (each rule has a test in the engine's `collab_objects` tests):
 //!
@@ -30,21 +29,18 @@
 //! A table renamed this way keeps the formulas that named it naming the table that kept the name.
 
 use std::collections::{HashMap, HashSet};
-
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use gridcraft_core::CellRef;
 use gridcraft_model::{Sheet, Workbook};
 use loro::{LoroDoc, LoroError, LoroMap, LoroValue, ValueOrContainer};
 use serde_json::{Map, Value as Json};
 
-use crate::fields::{Fields, SHEET_ATTACHED, SHEET_LISTS};
+use crate::fields::{Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
 use crate::formula::SheetLines;
+use crate::media::Media;
+use crate::replica::lock;
 use crate::schema;
-use crate::styles::hash;
-
-const BLOB_MIN: usize = 1024;
-const BLOB_MARK: char = '\u{1}';
 
 /// A list entry's key and its place in the list's order.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,13 +58,13 @@ pub(crate) type ListKeys = HashMap<&'static str, Vec<Entry>>;
 pub(crate) struct Blocks<'a> {
     pub root: String,
     pub map: LoroMap,
-    pub blobs: LoroMap,
+    media: &'a Mutex<Media>,
     pub written: &'a mut Vec<(String, String)>,
 }
 
 impl<'a> Blocks<'a> {
-    pub fn new(doc: &LoroDoc, root: String, written: &'a mut Vec<(String, String)>) -> Blocks<'a> {
-        Blocks { map: doc.get_map(&*root), root, blobs: doc.get_map(schema::BLOBS), written }
+    pub fn new(doc: &LoroDoc, media: &'a Mutex<Media>, root: String, written: &'a mut Vec<(String, String)>) -> Blocks<'a> {
+        Blocks { map: doc.get_map(&*root), root, media, written }
     }
 
     pub fn put(&mut self, key: &str, text: Option<String>) -> Result<(), LoroError> {
@@ -83,25 +79,14 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
-    /// The block of a list entry or a name: its place and `v`.
-    fn block(&self, z: f64, v: &Json) -> Result<String, LoroError> {
-        Ok(Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.stash(v)?)])).to_string())
+    /// The block of an entry of `field` (a list's or the names'): its place and `v`.
+    fn block(&self, field: &str, z: f64, v: &Json) -> String {
+        Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.doc_form(field, v))])).to_string()
     }
 
-    /// `v` with its long texts in the blobs root.
-    fn stash(&self, v: &Json) -> Result<Json, LoroError> {
-        Ok(match v {
-            Json::String(s) if s.len() >= BLOB_MIN || s.starts_with(BLOB_MARK) => {
-                let key = hash(s);
-                if self.blobs.get(&key).is_none() {
-                    self.blobs.insert(&key, s.as_str())?;
-                }
-                Json::String(format!("{BLOB_MARK}{key}"))
-            }
-            Json::Array(a) => Json::Array(a.iter().map(|x| self.stash(x)).collect::<Result<_, _>>()?),
-            Json::Object(o) => Json::Object(o.iter().map(|(k, x)| Ok((k.clone(), self.stash(x)?))).collect::<Result<_, LoroError>>()?),
-            other => other.clone(),
-        })
+    /// `v`, an entry of `field`, as the document has it: a picture by its hash.
+    fn doc_form(&self, field: &str, v: &Json) -> Json {
+        lock(self.media).hashed(field, v)
     }
 }
 
@@ -112,28 +97,15 @@ pub(crate) fn map_string(map: &LoroMap, key: &str) -> Option<String> {
     }
 }
 
-/// `v` with the texts it names in the blobs root put back.
-fn unstash(v: Json, blobs: &LoroMap) -> Json {
-    match v {
-        Json::String(s) => match s.strip_prefix(BLOB_MARK) {
-            Some(key) => Json::String(map_string(blobs, key).unwrap_or_default()),
-            None => Json::String(s),
-        },
-        Json::Array(a) => Json::Array(a.into_iter().map(|x| unstash(x, blobs)).collect()),
-        Json::Object(o) => Json::Object(o.into_iter().map(|(k, x)| (k, unstash(x, blobs))).collect()),
-        other => other,
-    }
-}
-
 fn split_key<'k>(key: &'k str, fields: &[&'static str]) -> Option<(&'static str, &'k str)> {
     let (field, rest) = key.split_once('/')?;
     Some((fields.iter().copied().find(|f| *f == field)?, rest))
 }
 
-fn read_block(text: &str, blobs: &LoroMap) -> Option<(f64, Json)> {
+fn read_block(text: &str) -> Option<(f64, Json)> {
     let mut block: Map<String, Json> = serde_json::from_str(text).ok()?;
     let z = block.get("z")?.as_f64()?;
-    Some((z, unstash(block.remove("v")?, blobs)))
+    Some((z, block.remove("v")?))
 }
 
 fn sorted(mut found: Vec<(f64, String, Json)>) -> (Vec<Json>, Vec<Entry>) {
@@ -143,13 +115,13 @@ fn sorted(mut found: Vec<(f64, String, Json)>) -> (Vec<Json>, Vec<Entry>) {
 
 /// The list fields of sheet `id` as the document has them, each in its order, with their keys. A
 /// field with no entries is left out, as the sheet's JSON leaves out an empty list.
-pub(crate) fn read_lists(doc: &LoroDoc, id: &str) -> (Fields, ListKeys) {
-    let blobs = doc.get_map(schema::BLOBS);
+pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fields, ListKeys) {
     let mut found: HashMap<&'static str, Vec<(f64, String, Json)>> = HashMap::new();
+    let mut media = lock(media);
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        if let Some((z, v)) = read_block(&text, &blobs) {
-            found.entry(field).or_default().push((z, k.to_string(), v));
+        if let Some((z, v)) = read_block(&text) {
+            found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v)));
         }
     });
     let mut fields = Fields::new();
@@ -169,7 +141,7 @@ pub(crate) fn restate(w: &mut Blocks<'_>, field: &str, key: &str, (z, v): (f64, 
     if map_string(&w.map, &key).as_deref() != Some(was) {
         return Ok(());
     }
-    let block = w.block(z, v)?;
+    let block = w.block(field, z, v);
     w.put(&key, Some(block))
 }
 
@@ -208,7 +180,7 @@ pub(crate) fn write_list(
             None => mint(),
         };
         if a.is_none_or(|i| old[i] != *v || keys[i].z.total_cmp(&z).is_ne()) {
-            let block = w.block(z, v)?;
+            let block = w.block(field, z, v);
             w.put(&format!("{field}/{key}"), Some(block))?;
         }
         out.push(Entry { key, z });
@@ -401,7 +373,7 @@ pub(crate) fn write_attached(
     for (at, v) in attached_entries(field, new) {
         let Some(key) = attached_key(field, lines, at) else { continue };
         if was.get(&key) != Some(&v) {
-            w.put(&key, Some(w.stash(&v)?.to_string()))?;
+            w.put(&key, Some(w.doc_form(field, &v).to_string()))?;
         }
         live.insert(key);
     }
@@ -413,14 +385,14 @@ pub(crate) fn write_attached(
 
 /// The attached fields of sheet `lines` as the document has them, at the places their lines have
 /// now; an entry on a line that doesn't show is left out.
-pub(crate) fn read_attached(doc: &LoroDoc, lines: &SheetLines<'_>) -> Fields {
-    let blobs = doc.get_map(schema::BLOBS);
+pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLines<'_>) -> Fields {
     let mut found: HashMap<&'static str, Vec<(CellRef, Json)>> = HashMap::new();
+    let mut media = lock(media);
     doc.get_map(&*schema::attached_root(lines.id)).for_each(|key, value| {
         let (Some((field, cell)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_ATTACHED), value) else { return };
         let Some((row, col)) = schema::parse_cell_key(cell) else { return };
         let (Some(r), Some(c), Ok(v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(&text)) else { return };
-        found.entry(field).or_default().push((CellRef::new(r, c), unstash(v, &blobs)));
+        found.entry(field).or_default().push((CellRef::new(r, c), media.resolved((lines.id, field), v)));
     });
     found.into_iter().filter_map(|(field, entries)| Some((field.to_string(), attached_json(field, entries)?))).collect()
 }
@@ -471,7 +443,7 @@ pub(crate) fn write_names(
     let mut out = Vec::with_capacity(named.len());
     for (((key, v, model), z), a) in named.into_iter().zip(places).zip(&assigned) {
         if a.is_none_or(|i| unscoped(&old[i]) != unscoped(model) || keys[i].z.total_cmp(&z).is_ne()) {
-            let block = w.block(z, &v)?;
+            let block = w.block(NAMES_FIELD, z, &v);
             w.put(&key, Some(block))?;
         }
         out.push(Entry { key, z });
@@ -489,11 +461,10 @@ pub(crate) fn write_names(
 /// sheet in `sheet_ids`; a name whose sheet the room no longer has is left out. Returns the
 /// workbook's JSON of them (`None` for none) and their keys and places.
 pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, Vec<Entry>) {
-    let blobs = doc.get_map(schema::BLOBS);
     let mut found: Vec<(f64, String, Json)> = Vec::new();
     doc.get_map(schema::NAMES).for_each(|key, value| {
         let ValueOrContainer::Value(LoroValue::String(text)) = value else { return };
-        let Some((z, mut v)) = read_block(&text, &blobs) else { return };
+        let Some((z, mut v)) = read_block(&text) else { return };
         if let Some(slot) = v.get_mut("scope") {
             match slot.as_str().map(|id| sheet_ids.iter().position(|s| s == id)) {
                 Some(Some(i)) => *slot = Json::from(i),

@@ -6,9 +6,8 @@ use std::collections::HashMap;
 
 use gridcraft_model::{Style, StyleId, StyleTable};
 
-/// FNV-1a, 64 bits: a stable hash of a text (a style's JSON, a picture's bytes), the same on every
-/// platform and build.
-pub(crate) fn hash(text: &str) -> String {
+/// FNV-1a, 64 bits: a stable hash of the style's JSON, the same on every platform and build.
+fn hash(text: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.bytes() {
         h ^= u64::from(b);

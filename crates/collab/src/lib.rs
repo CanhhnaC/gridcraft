@@ -12,6 +12,7 @@ mod cells;
 mod conflict;
 mod fields;
 mod formula;
+mod media;
 mod presence;
 mod replica;
 pub mod schema;

@@ -432,26 +432,39 @@ fn a_sort_while_someone_types_in_the_range_tells_them() {
 }
 
 #[test]
-fn a_picture_moved_sends_its_place_and_not_its_bytes() {
+fn a_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
     let mut p = room(2);
     let mut png = Vec::new();
     let img = image::RgbaImage::from_fn(64, 64, |x, y| image::Rgba([(x * 4) as u8, (y * 4) as u8, ((x + y) * 2) as u8, 255]));
     image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).expect("a png");
     p[0].run("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&png), "at": "B2"})).unwrap();
-    let added = p[0].take().expect("an update");
-    for q in p.iter_mut().skip(1) {
-        q.receive(&added);
-    }
-    let id = p[0].wb().sheet(0).and_then(|s| s.images.first()).map(|i| i.id).expect("the picture");
-    p[0].run("object.move", json!({"kind": "image", "id": id, "at": "F8"})).unwrap();
-    let moved = p[0].take().expect("an update");
-    for q in p.iter_mut().skip(1) {
-        q.receive(&moved);
-    }
-    same(&p);
-    assert!(added.len() > png.len(), "the picture went once: {} bytes for {} of picture", added.len(), png.len());
+    let media = p[0].link.take_media();
+    let added = p[0].link.take_local().expect("an update");
+    assert_eq!(media.len(), 1, "the picture's bytes go to the media store");
+    let (hash, bytes) = media[0].clone();
+    assert_eq!(*bytes, png);
+    assert!(!added.windows(png.len()).any(|w| w == png.as_slice()), "the update holds no picture");
+    assert!(added.len() < png.len(), "{} bytes of update for {} of picture", added.len(), png.len());
+
+    p[1].receive(&added);
+    let data = |q: &Peer| q.wb().sheet(0).and_then(|s| s.images.first()).map(|i| i.data.to_vec()).unwrap_or_default();
+    assert_ne!(data(&p[1]), png, "no bytes yet");
+    assert_eq!(p[1].link.missing_media(), vec![hash.clone()]);
+    let id = p[1].wb().sheet(0).and_then(|s| s.images.first()).map(|i| i.id).expect("the picture");
+    p[1].run("object.move", json!({"kind": "image", "id": id, "at": "F8"})).unwrap();
+    let moved = p[1].link.take_local().expect("an update");
     assert!(moved.len() < 600, "the move sent {} bytes", moved.len());
-    let at = p[1].wb().sheet(0).and_then(|s| s.images.first()).map(|i| (i.anchor.cell.row, i.anchor.cell.col));
+    p[0].receive(&moved);
+    assert_eq!(data(&p[0]), png, "a move made before the bytes arrived keeps the picture");
+
+    assert!(!p[1].link.put_media(&hash, vec![1, 2, 3]), "other bytes are refused");
+    assert!(p[1].link.put_media(&hash, png.clone()));
+    p[1].s.collab_sync();
+    p[1].check("media");
+    assert_eq!(data(&p[1]), png);
+    assert!(p[1].link.missing_media().is_empty());
+    same(&p);
+    let at = p[0].wb().sheet(0).and_then(|s| s.images.first()).map(|i| (i.anchor.cell.row, i.anchor.cell.col));
     assert_eq!(at, Some((7, 5)));
 }
 

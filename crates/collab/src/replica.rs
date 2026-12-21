@@ -24,6 +24,7 @@ use crate::cells;
 use crate::conflict::{Notice, Pending, Tracker};
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS, SHEET_REST, WORKBOOK_REST};
 use crate::formula::{self, Book, SheetLines};
+use crate::media::Media;
 use crate::schema::{self, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
 
@@ -71,16 +72,18 @@ fn loro<T>(r: Result<T, loro::LoroError>) -> Result<T, Error> {
     r.map_err(|e| Error::Loro(e.to_string()))
 }
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The byte side of a replica, which a host can hold apart from the model: the document, and how
-/// much of this replica's own history it has already handed out. Clones share both.
+/// The byte side of a replica, which a host can hold apart from the model: the document, how much
+/// of this replica's own history it has already handed out, and the pictures' bytes, which travel
+/// apart from the document ([`crate::media`]). Clones share all three.
 #[derive(Clone)]
 pub struct Link {
     doc: LoroDoc,
     taken: Arc<AtomicI32>,
+    media: Arc<Mutex<Media>>,
 }
 
 impl Default for Link {
@@ -92,7 +95,26 @@ impl Default for Link {
 impl Link {
     /// A new empty document. Loro gives it a random peer id, so no two sessions share one.
     pub fn new() -> Link {
-        Link { doc: LoroDoc::new(), taken: Arc::new(AtomicI32::new(0)) }
+        Link { doc: LoroDoc::new(), taken: Arc::new(AtomicI32::new(0)), media: Arc::default() }
+    }
+
+    /// The pictures this replica wrote since the last call, by the sha256 of their bytes in hex:
+    /// for the host to put in the room's media store, before the update that names them is sent.
+    pub fn take_media(&self) -> Vec<(String, Arc<Vec<u8>>)> {
+        lock(&self.media).take_outbox()
+    }
+
+    /// The hashes of pictures the document names whose bytes this replica lacks: for the host to
+    /// fetch from the room's media store and hand to [`Link::put_media`]. Until then the pictures
+    /// show empty.
+    pub fn missing_media(&self) -> Vec<String> {
+        lock(&self.media).missing()
+    }
+
+    /// Takes `bytes` as the bytes of the picture `sha256` names; the next apply shows the pictures
+    /// that lacked them. Returns `false`, taking nothing, when they aren't its bytes.
+    pub fn put_media(&self, sha256: &str, bytes: Vec<u8>) -> bool {
+        lock(&self.media).put(sha256, bytes)
     }
 
     pub fn peer(&self) -> u64 {
@@ -208,7 +230,7 @@ impl Inbox {
                     tracked(self, &keys);
                     self.workbook.extend(keys);
                 }
-                Root::Styles | Root::Tiles(_) | Root::Blobs => {}
+                Root::Styles | Root::Tiles(_) => {}
                 Root::Names => {
                     tracked(self, &keys());
                     self.names = true;
@@ -491,9 +513,10 @@ impl Replica {
         &self.synced
     }
 
-    /// Whether imports changed the document since the last apply.
+    /// Whether imports changed the document, or pictures' bytes it lacked arrived, since the last
+    /// apply.
     pub fn pending(&self) -> bool {
-        !lock(&self.inbox).is_empty()
+        !lock(&self.inbox).is_empty() || lock(&self.link.media).has_arrived()
     }
 
     /// Writes what `model` changed since the last flush or apply, as one commit with origin
@@ -532,7 +555,7 @@ impl Replica {
             };
             let json = fields::sheet_json(&synced.sheets[si]);
             let Some(v) = json.get(r.field).and_then(|l| l.get(at)) else { continue };
-            let mut w = Blocks::new(&doc, schema::objects_root(&r.sheet), &mut written);
+            let mut w = Blocks::new(&doc, &self.link.media, schema::objects_root(&r.sheet), &mut written);
             loro(blocks::restate(&mut w, r.field, &r.key, (entry.z, v), &r.was))?;
         }
         if !written.is_empty() {
@@ -582,7 +605,10 @@ impl Replica {
         structural: impl FnMut(&mut Workbook, usize, &[Edit]) -> bool,
         finish: impl FnOnce(&mut Workbook, &Applied),
     ) -> Result<Option<Arc<Workbook>>, Error> {
-        let inbox = std::mem::take(&mut *lock(&self.inbox));
+        let mut inbox = std::mem::take(&mut *lock(&self.inbox));
+        for (sheet, field) in lock(&self.link.media).take_arrived() {
+            inbox.entries.entry(sheet).or_default().insert(field);
+        }
         if inbox.is_empty() {
             return Ok(None);
         }
@@ -619,7 +645,7 @@ impl Replica {
         let lines: HashMap<String, Lines> = names.iter().map(|(id, _)| (id.clone(), Lines::read(doc, id))).collect();
         let book = book(&names, |id| lines.get(id));
         for host in &book.sheets {
-            let (sheet, _, _) = read_sheet(doc, host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
+            let (sheet, _, _) = read_sheet((doc, &self.link.media), host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
             wb.sheets.push(Arc::new(sheet));
         }
         if wb.sheets.is_empty() {
@@ -661,7 +687,7 @@ impl Replica {
                 Some(s) => Sheet { name: host.name.to_string(), cells: Default::default(), ..(**s).clone() },
                 None => Sheet::new(host.name),
             };
-            let (sheet, fragile, keys) = read_sheet(&doc, host, &book, &base, &mut wb.styles, &mut self.styles);
+            let (sheet, fragile, keys) = read_sheet((&doc, &self.link.media), host, &book, &base, &mut wb.styles, &mut self.styles);
             self.fragile.insert(host.id.to_string(), fragile);
             self.keys.insert(host.id.to_string(), keys);
             self.ids.insert(sheet.uid.get(), host.id.to_string());
@@ -733,7 +759,7 @@ impl Replica {
                 continue;
             }
             let (Some(si), Some(host)) = (self.index_of(wb, id), book.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
-            let (crdt, keys) = sheet_fields(&doc, host);
+            let (crdt, keys) = sheet_fields(&doc, &self.link.media, host);
             let take: Vec<&str> = changed.iter().copied().collect();
             wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &take, &crdt));
             self.keys.insert(id.clone(), keys);
@@ -817,7 +843,8 @@ impl Replica {
                 Some(s) => Arc::new(Sheet { name: name.clone(), ..(**s).clone() }),
                 None => {
                     let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
-                    let (sheet, fragile, keys) = read_sheet(doc, host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
+                    let (sheet, fragile, keys) =
+                        read_sheet((doc, &self.link.media), host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
                     self.fragile.insert(id.clone(), fragile);
                     self.keys.insert(id.clone(), keys);
                     self.ids.insert(sheet.uid.get(), id.clone());
@@ -873,7 +900,7 @@ impl Replica {
         }
         let names = sheet_names(&self.ids, wb);
         let book_now = book(&names, |id| self.lines.get(id));
-        applied.macros |= fields_from_doc(doc, wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys));
+        applied.macros |= fields_from_doc((doc, &self.link.media), wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys));
         for (id, (old, _)) in &moved {
             let (Some(si), Some(host)) = (self.index_of(wb, id), book_now.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
             let mut sheet = (*wb.sheets[si]).clone();
@@ -1062,11 +1089,11 @@ impl Replica {
     fn write_workbook(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, keys: &[&str]) -> Result<(), Error> {
         let json = fields::workbook_json(new);
         let whole: Vec<&str> = keys.iter().copied().filter(|k| *k != NAMES_FIELD).collect();
-        put(&mut Blocks::new(doc, schema::WORKBOOK.to_string(), &mut self.pending.writes), &whole, &json)?;
+        put(&mut Blocks::new(doc, &self.link.media, schema::WORKBOOK.to_string(), &mut self.pending.writes), &whole, &json)?;
         if keys.contains(&NAMES_FIELD) {
             let old_json = fields::workbook_json(old);
             let ids: Vec<String> = new.sheets.iter().map(|s| self.ids.get(&s.uid.get()).cloned().unwrap_or_default()).collect();
-            let mut w = Blocks::new(doc, schema::NAMES.to_string(), &mut self.pending.writes);
+            let mut w = Blocks::new(doc, &self.link.media, schema::NAMES.to_string(), &mut self.pending.writes);
             self.name_keys = loro(blocks::write_names(&mut w, (old_json.get(NAMES_FIELD), &self.name_keys), json.get(NAMES_FIELD), &ids))?;
         }
         Ok(())
@@ -1166,9 +1193,9 @@ impl Replica {
                 let written = self.pending.writes.len();
                 let (json, old_json) = (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default());
                 let whole: Vec<&str> = keys.iter().copied().filter(|k| fields::kept_whole(k)).collect();
-                put(&mut Blocks::new(doc, schema::sheet_root(id), &mut self.pending.writes), &whole, &json)?;
+                put(&mut Blocks::new(doc, &self.link.media, schema::sheet_root(id), &mut self.pending.writes), &whole, &json)?;
                 let known = self.keys.entry(id.clone()).or_default();
-                let mut w = Blocks::new(doc, schema::objects_root(id), &mut self.pending.writes);
+                let mut w = Blocks::new(doc, &self.link.media, schema::objects_root(id), &mut self.pending.writes);
                 let (peer, next) = (self.link.peer(), &mut self.next_entry);
                 let mut mint = || {
                     *next += 1;
@@ -1179,7 +1206,7 @@ impl Replica {
                     let now = loro(blocks::write_list(&mut w, field, (old_json.get(field), was), json.get(field), &mut mint))?;
                     known.insert(field, now);
                 }
-                let mut w = Blocks::new(doc, schema::attached_root(id), &mut self.pending.writes);
+                let mut w = Blocks::new(doc, &self.link.media, schema::attached_root(id), &mut self.pending.writes);
                 for field in SHEET_ATTACHED.iter().copied().filter(|f| keys.contains(f)) {
                     loro(blocks::write_attached(&mut w, field, host, (old_json.get(field), json.get(field)), |at| forward(at, sheet_edits)))?;
                 }
@@ -1417,7 +1444,7 @@ impl<'a> Writer<'a> {
 /// where the document holds other (a field written by someone who hadn't seen those lines), it is
 /// what counts. Returns whether macros changed.
 fn fields_from_doc(
-    doc: &LoroDoc,
+    (doc, media): (&LoroDoc, &Mutex<Media>),
     wb: &mut Workbook,
     (ids, book): (&HashMap<u64, String>, &Book<'_>),
     (list_keys, name_keys): (&mut HashMap<String, ListKeys>, &mut Vec<Entry>),
@@ -1428,7 +1455,7 @@ fn fields_from_doc(
     for si in 0..wb.sheets.len() {
         let Some(id) = ids.get(&wb.sheets[si].uid.get()) else { continue };
         let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
-        let (crdt, keys) = sheet_fields(doc, host);
+        let (crdt, keys) = sheet_fields(doc, media, host);
         list_keys.insert(id.clone(), keys);
         let keys = differing(&fields::sheet_json(&wb.sheets[si]), &crdt, SHEET_REST);
         if !keys.is_empty() {
@@ -1457,12 +1484,12 @@ fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
 
 /// Sheet `host`'s rest fields as the document has them, whole or one entry each, and the keys of
 /// its list entries.
-fn sheet_fields(doc: &LoroDoc, host: &SheetLines<'_>) -> (Fields, ListKeys) {
+fn sheet_fields(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>) -> (Fields, ListKeys) {
     let mut crdt = read_fields(&doc.get_map(&*schema::sheet_root(host.id)));
     crdt.retain(|k, _| fields::kept_whole(k));
-    let (lists, keys) = blocks::read_lists(doc, host.id);
+    let (lists, keys) = blocks::read_lists(doc, media, host.id);
     crdt.extend(lists);
-    crdt.extend(blocks::read_attached(doc, host));
+    crdt.extend(blocks::read_attached(doc, media, host));
     (crdt, keys)
 }
 
@@ -1696,14 +1723,14 @@ fn tiles_of(doc: &LoroDoc, id: &str) -> Vec<(u32, u32)> {
 /// Sheet `host` as the document has it, over `base`'s identity and view state, with the cells whose
 /// formula's form is fragile and the keys of its list entries.
 fn read_sheet(
-    doc: &LoroDoc,
+    (doc, media): (&LoroDoc, &Mutex<Media>),
     host: &SheetLines<'_>,
     book: &Book<'_>,
     base: &Sheet,
     table: &mut StyleTable,
     cache: &mut Styles,
 ) -> (Sheet, HashSet<(Line, Line)>, ListKeys) {
-    let (crdt, keys) = sheet_fields(doc, host);
+    let (crdt, keys) = sheet_fields(doc, media, host);
     let mut sheet = fields::sheet_from(base, SHEET_REST, &crdt);
     sheet.rows = read_formats(doc, host.id, true, host.rows, table, cache);
     sheet.cols = read_formats(doc, host.id, false, host.cols, table, cache);

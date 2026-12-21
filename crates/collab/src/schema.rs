@@ -20,7 +20,9 @@
 //! | `objects:<id>` | map | `<field>/<key>` → an entry of one of the sheet's object lists and its place in the list ([`crate::blocks`]) |
 //! | `attached:<id>` | map | `<field>/<row line>,<column line>` → a comment, hyperlink or cell picture |
 //! | `names` | map | `<scope sheet id>/<name in lower case>` → a defined name and its place in the list, its scope by sheet id |
-//! | `blobs` | map | a hash of a long text (a picture's bytes) → the text, which blocks name by the hash |
+//!
+//! A picture's bytes are not in the document: its `data` holds the sha256 of its bytes, which the
+//! room's media store keeps ([`crate::media`]).
 //!
 //! A commit that sorted or moved cells by position on some sheets carries the message
 //! [`MOVES_MESSAGE`] followed by their ids, comma-separated ([`crate::conflict`]).
@@ -45,7 +47,6 @@ pub(crate) const STYLES: &str = "styles";
 pub(crate) const SHEETS: &str = "sheets";
 pub(crate) const NAME_KEY: &str = "name";
 pub(crate) const NAMES: &str = "names";
-pub(crate) const BLOBS: &str = "blobs";
 pub(crate) const MOVES_MESSAGE: &str = "moves:";
 
 /// Rows and columns per tile. Loro decodes a container whole the first time it is read, so a tile
@@ -120,7 +121,6 @@ pub(crate) enum Root<'a> {
     Styles,
     Sheets,
     Names,
-    Blobs,
     Sheet(&'a str),
     Objects(&'a str),
     Attached(&'a str),
@@ -137,7 +137,6 @@ pub(crate) fn parse_root(name: &str) -> Option<Root<'_>> {
         STYLES => return Some(Root::Styles),
         SHEETS => return Some(Root::Sheets),
         NAMES => return Some(Root::Names),
-        BLOBS => return Some(Root::Blobs),
         _ => {}
     }
     let (kind, rest) = name.split_once(':')?;
