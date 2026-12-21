@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, UNDO_OFF};
+use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY};
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{Session, UiRequest};
@@ -174,24 +174,6 @@ fn a_remote_change_makes_no_undo_step() {
     b.receive(&a.take().unwrap());
     let d = b.s.doc().unwrap();
     assert!(d.undo.is_empty() && d.redo.is_empty());
-}
-
-#[test]
-fn undo_cannot_take_back_another_persons_edit() {
-    let (a, b) = pair();
-    let mut p = [a, b];
-    p[0].run("cell.set", json!({"cell": "A1", "input": "mine"})).unwrap();
-    p[1].run("cell.set", json!({"cell": "B1", "input": "theirs"})).unwrap();
-    exchange(&mut p);
-    let err = p[0].run("edit.undo", json!({})).unwrap_err();
-    assert!(err.contains(UNDO_OFF), "{err}");
-    assert!(p[0].run("edit.redo", json!({})).unwrap_err().contains(UNDO_OFF));
-    exchange(&mut p);
-    for peer in &p {
-        assert_eq!(peer.value(0, "A1"), Value::Text("mine".into()));
-        assert_eq!(peer.value(0, "B1"), Value::Text("theirs".into()));
-    }
-    assert!(gridcraft_engine::cmd::can_undo(&p[0].s).is_err(), "Undo shows as unavailable");
 }
 
 #[test]

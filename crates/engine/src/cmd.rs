@@ -131,17 +131,18 @@ pub fn has_doc(s: &Session) -> std::result::Result<(), String> {
 pub fn can_undo(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     not_grouping(s)?;
-    not_co_editing(s)?;
+    if let Some(can) = s.collab_can_undo(false) {
+        return can;
+    }
     if s.active().is_some_and(|d| !d.undo.is_empty()) { Ok(()) } else { Err("nothing to undo".into()) }
 }
 pub fn can_redo(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     not_grouping(s)?;
-    not_co_editing(s)?;
+    if let Some(can) = s.collab_can_undo(true) {
+        return can;
+    }
     if s.active().is_some_and(|d| !d.redo.is_empty()) { Ok(()) } else { Err("nothing to redo".into()) }
-}
-fn not_co_editing(s: &Session) -> std::result::Result<(), String> {
-    if s.active().is_some_and(|d| d.collab != crate::collab::Mode::Off) { Err(crate::collab::UNDO_OFF.into()) } else { Ok(()) }
 }
 /// Undo and Redo wait while an undo group is open on the active document (an action that spans
 /// several calls is still running).

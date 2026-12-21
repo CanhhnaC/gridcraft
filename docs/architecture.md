@@ -22,7 +22,7 @@ including tests, 2026-10-10.
 | L2 | `xlsx` | ~10.7k | XLSX read/write (transitional and strict read), CSV/TSV, XLSB and ODS data import, PivotTable caches, DrawingML charts and drawings; byte slices only (WASM-safe); lenient reader that reports warnings |
 | L2 | `pdf` | ~1k | Small PDF 1.7 writer (14 standard fonts, vectors, images) for print and export |
 | L3 | `chart` | ~2.9k | Toolkit-free chart layout to drawing primitives, a rasterizer, sparklines |
-| L4 | `collab` | ~4.7k | Real-time co-editing: the Loro CRDT document kept beside the workbook (schema 2: rows and columns ordered by ids of their own, cells in 64 × 32 tiles keyed by those ids, formulas holding references by id), flushed from and applied to the model; row and column inserts and deletes travel as line edits and replay through the engine's reference rewrite; objects, rules, comments and defined names are blocks of their own, and a write lost to one made at the same time is reported |
+| L4 | `collab` | ~5.0k | Real-time co-editing: the Loro CRDT document kept beside the workbook (schema 2: rows and columns ordered by ids of their own, cells in 64 × 32 tiles keyed by those ids, formulas holding references by id), flushed from and applied to the model; row and column inserts and deletes travel as line edits and replay through the engine's reference rewrite; objects, rules, comments and defined names are blocks of their own, a write lost to one made at the same time is reported; Undo and Redo take back only the session's own steps |
 | L5 | `engine` | ~17.7k | `Session`: open workbooks, selection, history (COW snapshots), clipboard, fill, sort, filter, PivotTables, what-if, print, file I/O (`io.rs`), and the command registry (`cmd/*`, 313 commands) with the Excel ribbon catalog (`catalog.rs`) |
 | L6 | `ui-egui` | ~11.6k | Excel-style UI (title bar, QAT, ribbon, formula bar, virtualised grid, editor, tabs, status bar, dialogs, task panes, chart view) and the control channel |
 | L6 | `mcp` | ~1.4k | MCP server over stdio (hand-written JSON-RPC), headless or bridged to a running app |
@@ -48,7 +48,10 @@ including tests, 2026-10-10.
 2. **Edits** change the model through copy-on-write bands; undo keeps the previous snapshot.
    Undo retains at most 100 steps and trims older steps when its estimated retained cell storage
    exceeds 128 MiB. The newest step remains undoable even if that step alone exceeds the budget.
-   The estimate is a history policy, not a measure or hard cap of process memory.
+   The estimate is a history policy, not a measure or hard cap of process memory. While a workbook
+   is co-edited, each step is flushed as one commit and Undo and Redo go to the replica's undo
+   manager instead, which takes back this session's steps and leaves everyone else's (the
+   engine's `collab.rs`).
 3. **Recalc** marks dependents of changed cells dirty through the dependency graph (with range
    nodes for range dependents), evaluates in topological order, spills dynamic arrays and reports
    `#SPILL!`/cycles. Volatile functions are always dirty.
@@ -300,3 +303,4 @@ rpm, tarball), FreeBSD, and web (WASM; WebGPU or WebGL2). Release workflows in
 | 2026-12-22 | minor | `collab` schema 2: line ids with their own ordering CRDT, cells in tiles keyed by line ids, line formats per line, formulas with references by id; the cell store keeps each band row behind `Arc` so a keystroke on wide rows copies one row |
 | 2026-12-22 | minor | `collab` shares row and column inserts and deletes: the engine logs each line edit it rewrites references for, the replica writes it as line ids, and a remote edit is replayed through the same rewrite and checked against the document |
 | 2026-12-22 | minor | `collab` keeps each chart, shape, table, rule, comment and defined name in a block of its own (styles by content; a picture by the sha256 of its bytes, which travel through the room's media store): adds made at once both stay with ids repaired alike on every replica, and the replica tells its engine when a block it wrote was replaced, when ranges may have moved under an object, and when cells were sorted under someone typing |
+| 2026-12-22 | minor | Undo and Redo while co-editing go to the replica's undo manager: a step per engine history entry, labelled as it; changes without a step, the styles and tiles others may use, and id repairs are committed apart and never undone; rows another session typed into go with an undone insert and come back with its redo |

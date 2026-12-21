@@ -50,7 +50,7 @@ impl Peer {
     }
 
     pub fn sync(&mut self, at: &str) {
-        self.replica.flush(&self.model, &[], &[]).expect("flush");
+        self.replica.flush(&self.model, &[], &[], Some("Edit")).expect("flush");
         if !self.replica.pending() {
             self.check(&format!("{at}: flush"));
             return;

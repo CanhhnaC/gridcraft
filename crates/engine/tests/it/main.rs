@@ -12,6 +12,7 @@ mod collab_converge;
 mod collab_objects;
 mod collab_room;
 mod collab_structure;
+mod collab_undo;
 mod command_sequence_fuzz;
 mod cross_sheet_cut;
 mod csv_export_budget;

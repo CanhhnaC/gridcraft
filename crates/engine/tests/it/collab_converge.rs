@@ -3,7 +3,7 @@
 //! clearing, copy and paste, fills, formats, merges, sorts, sheets added, renamed, moved, copied
 //! and deleted, rows and columns inserted and deleted anywhere, charts, shapes, tables, rules,
 //! validations, names, comments and links added, moved and deleted, undo groups ended and rolled back,
-//! refused Undo, a command that panics, one that panics after inserting rows) while updates
+//! undo and redo of a session's own steps, a command that panics, one that panics after inserting rows) while updates
 //! arrive late, out of order and twice. The main check runs after every
 //! flush and apply; once everything has arrived, every model and every document is equal. On odd
 //! seeds, which write no volatile formula, every session's formulas also hold the same results,
@@ -16,7 +16,6 @@
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use gridcraft_engine::collab::UNDO_OFF;
 use gridcraft_engine::collab::loro::LoroValue;
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
@@ -167,7 +166,8 @@ fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
         72 | 73 => vec![("home.deleteSheet", json!({"sheet": sheet(rng, wb)}))],
         74..=78 => vec![("sheet.activate", json!({"sheet": sheet(rng, wb)}))],
         79..=82 => vec![("selection.set", json!({"range": range(rng)}))],
-        83..=85 => vec![(rng.pick(&["edit.undo", "edit.redo"]), json!({}))],
+        83 | 84 => vec![(rng.pick(&["edit.undo", "edit.redo"]), json!({}))],
+        85 => vec![("edit.undo", json!({})), ("edit.redo", json!({}))],
         86 => vec![(rng.pick(&["home.insertRows", "home.deleteRows"]), lines(rng, true))],
         87 => vec![(rng.pick(&["home.insertColumns", "home.deleteColumns"]), lines(rng, false))],
         88 | 89 => vec![("home.insertCells", json!({"range": range(rng), "shift": rng.pick(&["down", "right"])}))],
@@ -193,8 +193,7 @@ fn run(peer: &mut Peer, id: &'static str, params: Json) {
         if r.is_ok() { e.0 += 1 } else { e.1 += 1 }
     });
     match r {
-        Err(e) if id == "edit.undo" || id == "edit.redo" => assert!(e.contains(UNDO_OFF) || in_group, "{id}: {e}"),
-        Ok(_) if matches!(id, "edit.undo" | "edit.redo") => panic!("{id} ran while co-editing"),
+        Err(e) if id == "edit.undo" || id == "edit.redo" => assert!(e.contains("nothing to") || in_group, "{id}: {e}"),
         _ => {}
     }
 }

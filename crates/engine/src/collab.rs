@@ -14,8 +14,12 @@
 //! version kept, ranges that may point at old places, cells moved under someone typing) is told
 //! as a message ([`gridcraft_collab::Notice`]).
 //!
-//! Still refused with a message instead of being half supported: Undo and Redo, because a snapshot
-//! undo would also take back other people's edits.
+//! Undo and Redo take back this session's own steps and leave everyone else's: each step the
+//! engine records (a [`crate::HistoryEntry`]) is flushed as one commit, and `edit.undo` and
+//! `edit.redo` go to the replica's undo manager, whose result the model takes as it takes an
+//! import. The history's snapshots only roll back a command that fails or a group rolled back,
+//! before its flush. A change the engine records no step for is flushed apart, and undo passes
+//! over it.
 
 use std::sync::Arc;
 
@@ -24,9 +28,8 @@ use gridcraft_model::Workbook;
 
 use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session, Trust, UiRequest};
 
-pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Notice, Presence, SCHEMA, View, loro};
+pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Notice, PLAIN_ORIGIN, Presence, SCHEMA, View, loro};
 
-pub const UNDO_OFF: &str = "Undo and Redo aren't available while co-editing yet.";
 pub const READ_ONLY: &str = "You can view this workbook but not edit it in this room.";
 pub const OBJECT_REPLACED: &str =
     "Someone else changed a chart, picture, shape, table, rule or comment you changed at the same time, and their version was kept.";
@@ -190,7 +193,8 @@ impl Session {
     fn sync_doc(&mut self, ci: usize, di: usize) {
         let c = &mut self.collab[ci];
         let d = &mut self.docs[di];
-        let flushed = if d.collab == Mode::Edit { c.replica.flush(&d.wb, &d.line_edits, &d.moved_cells) } else { Ok(false) };
+        let step = d.undo.last().map(|e| e.label.as_str());
+        let flushed = if d.collab == Mode::Edit { c.replica.flush(&d.wb, &d.line_edits, &d.moved_cells, step) } else { Ok(false) };
         d.line_edits.clear();
         d.moved_cells.clear();
         if d.collab == Mode::Edit {
@@ -274,6 +278,75 @@ impl Session {
                 self.mode = EditMode::Ready;
             }
         }
+    }
+
+    /// Whether Undo (`redo`: Redo) has a step to take on the active document while it is
+    /// co-edited: `None` when it isn't, or co-editing stopped, and the engine's history serves.
+    pub(crate) fn collab_can_undo(&self, redo: bool) -> Option<std::result::Result<(), String>> {
+        let d = self.active()?;
+        let c = self.coedit(d.uid).filter(|c| c.stopped.is_none() && d.collab != Mode::Off)?;
+        Some(match d.collab {
+            Mode::Read => Err(READ_ONLY.into()),
+            _ if if redo { c.replica.can_redo() } else { c.replica.can_undo() } => Ok(()),
+            _ => Err(if redo { "nothing to redo" } else { "nothing to undo" }.into()),
+        })
+    }
+
+    /// Undoes (`redo`: redoes) up to `steps` of this session's own steps on the active co-edited
+    /// document; `None` when the engine's history serves ([`Session::collab_can_undo`]).
+    pub(crate) fn collab_undo(&mut self, redo: bool, steps: u32) -> Option<Result<serde_json::Value>> {
+        let di = self.active;
+        let ci = self.collab.iter().position(|c| self.docs.get(di).is_some_and(|d| c.doc == d.uid) && c.stopped.is_none())?;
+        if self.docs[di].collab != Mode::Edit {
+            return None;
+        }
+        self.sync_doc(ci, di);
+        let mut label = None;
+        for _ in 0..steps {
+            if self.collab[ci].stopped.is_some() {
+                break;
+            }
+            let c = &mut self.collab[ci];
+            let d = &mut self.docs[di];
+            let before = d.wb.clone();
+            let calc = &mut d.calc;
+            let replica = &mut c.replica;
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replica.undo(&before, redo, crate::cmd::sheet::apply_line_edits, |wb, applied| {
+                    prepare(wb, applied.macros);
+                    recalc(calc, wb, applied);
+                })
+            }));
+            match done {
+                Ok(Ok(Some((wb, step)))) => {
+                    label = Some(step);
+                    self.take_applied(di, &before, wb);
+                    self.verify(ci, di, if redo { "redo" } else { "undo" });
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    let why = e.to_string();
+                    self.collab[ci].stopped = Some(why.clone());
+                    self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
+                    break;
+                }
+                Err(_) => {
+                    let d = &mut self.docs[di];
+                    d.wb = before;
+                    d.calc.rebuild(&d.wb);
+                    let why = "an undo could not be applied".to_string();
+                    self.collab[ci].stopped = Some(why.clone());
+                    self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}. Your copy is kept as it was.")));
+                    break;
+                }
+            }
+        }
+        Some(match (label, &self.collab[ci].stopped) {
+            (Some(label), _) if redo => Ok(serde_json::json!({ "redone": label })),
+            (Some(label), _) => Ok(serde_json::json!({ "undone": label })),
+            (None, Some(why)) => Err(EngineError::Other(format!("Co-editing stopped: {why}"))),
+            (None, None) => Err(EngineError::Other(if redo { "nothing to redo" } else { "nothing to undo" }.into())),
+        })
     }
 
     /// The main check: the document's model equals a model read fresh from its replica's

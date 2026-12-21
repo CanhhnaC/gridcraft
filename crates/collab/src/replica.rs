@@ -15,7 +15,7 @@ use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
 use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
 use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
 use loro::event::{Diff, DiffEvent};
-use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer};
+use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, UndoItemMeta, UndoManager, ValueOrContainer};
 use serde_json::Value as Json;
 
 use crate::axis::{self, Axis, Line};
@@ -28,12 +28,17 @@ use crate::media::Media;
 use crate::schema::{self, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
 
-/// The origin of the commits a flush makes.
+/// The origin of the commit a flush makes for an undo step the engine recorded: one per step.
 pub const LOCAL_ORIGIN: &str = "local";
 
-/// The origin of the commits that write the records of inserted lines, apart from the rest of a
-/// flush: an undo leaves them alone, as a record is never removed.
-pub const AXIS_ORIGIN: &str = "axis";
+/// The origin of the commit a flush makes for a change the engine recorded no undo step for: an
+/// undo passes over it as over another replica's.
+pub const PLAIN_ORIGIN: &str = "plain";
+
+/// The origin of the commits that write records nothing removes, apart from the rest of a flush:
+/// inserted lines, styles by content and the tiles a sheet has cells in. Another replica's cells
+/// may use them, so an undo leaves them alone.
+pub const RECORD_ORIGIN: &str = "record";
 
 /// The origin of the commits that write back the ids and table names an apply gave entries two
 /// replicas added at once with the same: an undo leaves them alone, as no one made them.
@@ -192,6 +197,8 @@ struct Inbox {
     names: bool,
     /// The blocks and fields imports changed, (root, key), for [`Tracker::notices`].
     changed: Vec<(String, String)>,
+    /// Takes this replica's own changes too: an undo's, which the model takes as an import's.
+    local: bool,
 }
 
 impl Inbox {
@@ -209,7 +216,7 @@ impl Inbox {
     }
 
     fn take(&mut self, e: &DiffEvent<'_>) {
-        if e.triggered_by != EventTriggerKind::Import || self.reload {
+        if (e.triggered_by != EventTriggerKind::Import && !self.local) || self.reload {
             return;
         }
         for c in &e.events {
@@ -422,6 +429,11 @@ pub struct Replica {
     next_entry: u64,
     /// The entries whose id or name the last read changed from the document's, to write back.
     restate: Vec<Restate>,
+    /// Tiles this flush put cells in that the document hadn't recorded, by sheet id.
+    new_tiles: Vec<(String, String)>,
+    undo: UndoManager,
+    /// The label of the step a flush commits, or an undo or redo performs.
+    step: Arc<Mutex<LoroValue>>,
     tracker: Tracker,
     pending: Pending,
     inbox: Arc<Mutex<Inbox>>,
@@ -439,7 +451,11 @@ struct Restate {
 
 impl Replica {
     fn new(link: Link, synced: Arc<Workbook>) -> Replica {
+        let step = Arc::new(Mutex::new(LoroValue::Null));
         Replica {
+            undo: undo_manager(&link.doc, &step),
+            step,
+            new_tiles: Vec::new(),
             link,
             synced,
             ids: HashMap::new(),
@@ -477,7 +493,8 @@ impl Replica {
         let mut r = Replica::new(link, wb.clone());
         loro(r.link.doc.get_map(schema::META).insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
         let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
-        r.write(&blank, &wb, (&[], &[]), true)?;
+        r.write(&blank, &wb, (&[], &[]), None, true)?;
+        r.undo.clear();
         r.tracker.reset(&r.link.doc);
         r.listen();
         Ok((r, left_out(&wb)))
@@ -525,18 +542,62 @@ impl Replica {
     /// they are, so the cells they move keep their keys. `moved` are the sheets, by uid, whose
     /// cells were sorted or moved by position since: the commit says so, for whoever typed there
     /// at the same time to be told. Returns whether the model had changed.
-    pub fn flush(&mut self, model: &Arc<Workbook>, edits: &[(u64, Edit)], moved: &[u64]) -> Result<bool, Error> {
+    pub fn flush(&mut self, model: &Arc<Workbook>, edits: &[(u64, Edit)], moved: &[u64], step: Option<&str>) -> Result<bool, Error> {
         self.write_back()?;
         if Arc::ptr_eq(model, &self.synced) {
             return Ok(false);
         }
         let old = self.synced.clone();
-        let names = self.write(&old, model, (edits, moved), false)?;
+        let names = self.write(&old, model, (edits, moved), step, false)?;
         self.synced = model.clone();
         if names && self.names_differ(model) {
             lock(&self.inbox).sheets = true;
         }
         Ok(true)
+    }
+
+    /// Whether an undo step of this replica's is left: one with no effect left (other replicas
+    /// changed all it did) may be among them.
+    pub fn can_undo(&self) -> bool {
+        self.undo.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.undo.can_redo()
+    }
+
+    /// Undoes this replica's last step that still has an effect (`redo`: redoes the last one
+    /// undone), leaving what other replicas changed since, and takes the result into `model` as
+    /// [`Replica::apply`] takes an import. Flush and apply first. Returns the new model and the
+    /// step's label; `None` when no step with an effect was left.
+    pub fn undo(
+        &mut self,
+        model: &Arc<Workbook>,
+        redo: bool,
+        structural: impl FnMut(&mut Workbook, usize, &[Edit]) -> bool,
+        finish: impl FnOnce(&mut Workbook, &Applied),
+    ) -> Result<Option<(Arc<Workbook>, String)>, Error> {
+        lock(&self.inbox).local = true;
+        let did = if redo { self.undo.redo() } else { self.undo.undo() };
+        let inbox = std::mem::take(&mut *lock(&self.inbox));
+        if !loro(did)? {
+            return Ok(None);
+        }
+        let label = match &*lock(&self.step) {
+            LoroValue::String(s) => s.to_string(),
+            _ => String::new(),
+        };
+        let mut wb = (**model).clone();
+        let applied = if inbox.reload { self.reload(&mut wb) } else { self.apply_changes(&mut wb, &inbox, structural) };
+        let doc = self.link.doc.clone();
+        if inbox.reload {
+            self.tracker.reset(&doc);
+        } else {
+            self.tracker.committed(&doc, Pending { writes: inbox.changed, ..Pending::default() });
+        }
+        finish(&mut wb, &applied);
+        self.synced = Arc::new(wb);
+        Ok(Some((self.synced.clone(), label)))
     }
 
     /// Writes the ids and table names the last read repaired, as the synced model has them, in a
@@ -1048,7 +1109,7 @@ impl Replica {
         if marks.is_empty() {
             return Ok(by_sheet);
         }
-        doc.set_next_commit_origin(AXIS_ORIGIN);
+        doc.set_next_commit_origin(RECORD_ORIGIN);
         doc.commit();
         for (id, rows, line, shown) in marks {
             self.pending.lines.insert(id.clone());
@@ -1061,7 +1122,14 @@ impl Replica {
 
     /// Writes what `new` changed since `old`; returns whether a sheet was added, deleted, moved or
     /// renamed.
-    fn write(&mut self, old: &Workbook, new: &Workbook, (edits, moved): (&[(u64, Edit)], &[u64]), full: bool) -> Result<bool, Error> {
+    fn write(
+        &mut self,
+        old: &Workbook,
+        new: &Workbook,
+        (edits, moved): (&[(u64, Edit)], &[u64]),
+        step: Option<&str>,
+        full: bool,
+    ) -> Result<bool, Error> {
         let doc = self.link.doc.clone();
         let edits = self.write_lines(&doc, new, edits)?;
         let normal = new.styles.get(StyleId::DEFAULT);
@@ -1078,10 +1146,37 @@ impl Replica {
         if !moved.is_empty() {
             doc.set_next_commit_message(&format!("{}{}", schema::MOVES_MESSAGE, moved.join(",")));
         }
-        doc.set_next_commit_origin(LOCAL_ORIGIN);
+        doc.set_next_commit_origin(if step.is_some() { LOCAL_ORIGIN } else { PLAIN_ORIGIN });
+        *lock(&self.step) = LoroValue::from(step.unwrap_or_default());
         doc.commit();
+        self.write_records(&doc)?;
         self.tracker.committed(&doc, std::mem::take(&mut self.pending));
         Ok(names)
+    }
+
+    /// Writes the styles and tiles this flush used that the document lacks, in a commit no undo
+    /// removes: another replica's cells may use a style or a tile this one wrote first.
+    fn write_records(&mut self, doc: &LoroDoc) -> Result<(), Error> {
+        let styles_map = doc.get_map(schema::STYLES);
+        let mut wrote = false;
+        for named in self.styles.take_new() {
+            if self.written_styles.insert(named.key.clone()) && styles_map.get(&named.key).is_none() {
+                loro(styles_map.insert(&named.key, named.json))?;
+                wrote = true;
+            }
+        }
+        for (id, tile) in std::mem::take(&mut self.new_tiles) {
+            let tiles = doc.get_map(&*schema::tiles_root(&id));
+            if tiles.get(&tile).is_none() {
+                loro(tiles.insert(&tile, true))?;
+                wrote = true;
+            }
+        }
+        if wrote {
+            doc.set_next_commit_origin(RECORD_ORIGIN);
+            doc.commit();
+        }
+        Ok(())
     }
 
     /// Writes the workbook fields `keys`, the defined names one each, after the sheets: a name
@@ -1170,7 +1265,6 @@ impl Replica {
         let new_names = sheet_names(&self.ids, new);
         let lines = &self.lines;
         let book = book(&new_names, |id| lines.get(id));
-        let styles_map = doc.get_map(schema::STYLES);
         let empty = Sheet::new("");
         for sheet in &new.sheets {
             let Some(id) = self.ids.get(&sheet.uid.get()) else { continue };
@@ -1222,21 +1316,19 @@ impl Replica {
                     flush.formats(rows, a, b, &mut self.styles)?;
                 }
             }
-            if flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default())? {
+            let (typed, tiles) = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default())?;
+            if typed {
                 self.pending.typed.insert(id.clone());
             }
+            self.new_tiles.extend(tiles.into_iter().map(|t| (id.clone(), t)));
         }
         if !edits.is_empty() {
             for sheet in &new.sheets {
                 let Some(host) = self.ids.get(&sheet.uid.get()).and_then(|id| book.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
                 if let Some(fragile) = self.fragile.get_mut(host.id).filter(|f| !f.is_empty()) {
-                    settle(doc, (host, &book), sheet, &new.styles, &mut self.styles, fragile)?;
+                    let tiles = settle(doc, (host, &book), sheet, &new.styles, &mut self.styles, fragile)?;
+                    self.new_tiles.extend(tiles.into_iter().map(|t| (host.id.to_string(), t)));
                 }
-            }
-        }
-        for named in self.styles.take_new() {
-            if self.written_styles.insert(named.key.clone()) && styles_map.get(&named.key).is_none() {
-                loro(styles_map.insert(&named.key, named.json))?;
             }
         }
         Ok(names)
@@ -1246,6 +1338,7 @@ impl Replica {
 /// After this replica moved lines: writes `sheet`'s cells whose fragile form now reads other than
 /// the model has them, as the model has them. The engine's edit is what this replica did, so its
 /// result stands; a form that still reads the same stays (fragile while it names a hidden line).
+/// Returns the tiles it put cells in that the document hadn't recorded.
 fn settle(
     doc: &LoroDoc,
     (host, book): (&SheetLines<'_>, &Book<'_>),
@@ -1253,7 +1346,7 @@ fn settle(
     table: &StyleTable,
     styles: &mut Styles,
     fragile: &mut HashSet<(Line, Line)>,
-) -> Result<(), Error> {
+) -> Result<Vec<String>, Error> {
     let styles_map = doc.get_map(schema::STYLES);
     let mut scratch = table.clone();
     let mut interned: HashMap<String, StyleId> = HashMap::new();
@@ -1276,7 +1369,7 @@ fn settle(
     for at in write {
         w.put(host, at, sheet.cells.get(at).map(|c| cell_text(styles, table, c, host.id, book)))?;
     }
-    Ok(())
+    Ok(w.new_tiles)
 }
 
 /// A flush of one sheet: its lines now, the workbook's, its styles, and the line edits made on it.
@@ -1291,8 +1384,9 @@ struct Flush<'a> {
 impl Flush<'_> {
     /// Writes the cells that changed since `old`. With no line edits the store's own diff gives
     /// them; otherwise every cell is checked but one that only moved, which keeps its key.
-    /// Writes the cells that changed from `old` to `new`; returns whether it wrote any.
-    fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles, fragile: &mut HashSet<(Line, Line)>) -> Result<bool, Error> {
+    /// Returns whether it wrote any, and the tiles it put cells in that the document hadn't
+    /// recorded.
+    fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles, fragile: &mut HashSet<(Line, Line)>) -> Result<(bool, Vec<String>), Error> {
         let id = self.host.id;
         let mut w = Writer::new(self.doc, id, fragile);
         let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
@@ -1300,7 +1394,7 @@ impl Flush<'_> {
             for at in new.cells.diff(&old.cells) {
                 w.put(self.host, at, new.cells.get(at).map(&mut text))?;
             }
-            return Ok(w.wrote);
+            return Ok((w.wrote, w.new_tiles));
         }
         for (at, cell) in new.cells.iter() {
             let prior = backward(at, self.edits).and_then(|p| old.cells.get(p));
@@ -1315,7 +1409,7 @@ impl Flush<'_> {
                 w.put(self.host, at, None)?;
             }
         }
-        Ok(w.wrote)
+        Ok((w.wrote, w.new_tiles))
     }
 
     /// Writes the line formats of one axis that changed from `old` to `new`, by line. After line
@@ -1393,6 +1487,20 @@ fn read_returned(
     );
 }
 
+/// The undo manager of a replica's document: a step per commit of origin [`LOCAL_ORIGIN`], each
+/// labelled with `step` as it was when the step was made.
+fn undo_manager(doc: &LoroDoc, step: &Arc<Mutex<LoroValue>>) -> UndoManager {
+    let mut undo = UndoManager::new(doc);
+    undo.set_merge_interval(0);
+    for origin in [PLAIN_ORIGIN, RECORD_ORIGIN, REPAIR_ORIGIN] {
+        undo.add_exclude_origin_prefix(origin);
+    }
+    let (push, pop) = (step.clone(), step.clone());
+    undo.set_on_push(Some(Box::new(move |_, _, _| UndoItemMeta { value: lock(&push).clone(), cursors: Vec::new() })));
+    undo.set_on_pop(Some(Box::new(move |_, _, meta| *lock(&pop) = meta.value)));
+    undo
+}
+
 /// Where a flush puts one sheet's cells: its tiles, each map got once.
 struct Writer<'a> {
     doc: &'a LoroDoc,
@@ -1403,11 +1511,13 @@ struct Writer<'a> {
     fragile: &'a mut HashSet<(Line, Line)>,
     /// Whether a cell was written.
     wrote: bool,
+    /// Tiles a cell was put in that the document hasn't recorded.
+    new_tiles: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
     fn new(doc: &'a LoroDoc, id: &'a str, fragile: &'a mut HashSet<(Line, Line)>) -> Writer<'a> {
-        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile, wrote: false }
+        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile, wrote: false, new_tiles: Vec::new() }
     }
 
     fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, text: Option<String>) -> Result<(), Error> {
@@ -1421,7 +1531,7 @@ impl<'a> Writer<'a> {
             None => {
                 let name = schema::tile_key(tile);
                 if self.tiles.get(&name).is_none() {
-                    loro(self.tiles.insert(&name, true))?;
+                    self.new_tiles.push(name);
                 }
                 let m = self.doc.get_map(&*schema::cells_root(self.id, tile));
                 self.maps.insert(tile, m.clone());

@@ -195,6 +195,9 @@ fn coalesce(cells: &[CellRef]) -> Vec<RangeRef> {
 /// Restore prior content and selection while keeping the active formula region and save-point identity.
 fn undo(s: &mut Session, p: &Json) -> Result<Json> {
     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
+    if let Some(done) = s.collab_undo(false, steps) {
+        return done;
+    }
     let region = s.region();
     let d = s.doc_mut()?;
     let mut label = String::new();
@@ -226,6 +229,9 @@ fn undo(s: &mut Session, p: &Json) -> Result<Json> {
 /// Reapply undone content while retaining the current formula region and original history labels.
 fn redo(s: &mut Session, p: &Json) -> Result<Json> {
     let steps = u32_param(p, "steps").unwrap_or(1).max(1);
+    if let Some(done) = s.collab_undo(true, steps) {
+        return done;
+    }
     let region = s.region();
     let d = s.doc_mut()?;
     let mut label = String::new();
