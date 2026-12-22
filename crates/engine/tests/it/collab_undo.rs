@@ -70,6 +70,34 @@ fn undo_leaves_a_cell_someone_else_changed_since() {
     }
 }
 
+/// Known loss: Bob clears a cell, Ann types over it, then Ann takes that back, so the cell shows
+/// Bob's clear again. Bob's undo of the clear finds nothing left to undo, because someone else
+/// changed the cell since, even though they took the change back; the value the cell held before
+/// the clear is gone. This holds whether Bob hears Ann's undo before his own or not.
+#[test]
+fn known_loss_a_clear_written_over_and_taken_back_cannot_be_undone() {
+    for heard in [false, true] {
+        let mut p = room(2);
+        set(&mut p[0], "A1", "before");
+        exchange(&mut p);
+        p[1].run("edit.clearContents", json!({"range": "A1"})).unwrap();
+        exchange(&mut p);
+        set(&mut p[0], "A1", "ann");
+        exchange(&mut p);
+        p[0].run("edit.undo", json!({})).unwrap();
+        if heard {
+            exchange(&mut p);
+            assert_eq!(p[1].value(0, "A1"), Value::Empty, "Ann's undo gives back Bob's clear");
+            assert!(gridcraft_engine::cmd::can_undo(&p[1].s).is_ok(), "Undo is still offered to Bob");
+        }
+        let err = p[1].run("edit.undo", json!({})).unwrap_err();
+        assert!(err.contains("nothing to undo"), "{err}");
+        exchange(&mut p);
+        same(&p);
+        assert_eq!(p[0].value(0, "A1"), Value::Empty, "heard {heard}");
+    }
+}
+
 #[test]
 fn undo_then_redo_gives_back_what_was_there() {
     let mut p = room(2);
