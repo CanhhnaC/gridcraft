@@ -7,7 +7,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
+use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
 use gridcraft_model::preserved::Preserved;
 use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
@@ -756,7 +756,12 @@ impl Replica {
             applied
         } else {
             let mut applied = self.apply_changes(&mut wb, &inbox, structural);
-            applied.notices = self.tracker.notices(&self.link.doc, &inbox.changed, |sheet| self.kept.get(sheet).is_some_and(|n| *n > 0));
+            applied.notices = self.tracker.notices(
+                &self.link.doc,
+                &inbox.changed,
+                |sheet| self.kept.get(sheet).is_some_and(|n| *n > 0),
+                |(sheet, rows, line)| self.lines.get(sheet).is_some_and(|l| l.axis(*rows).index_of(line).is_none()),
+            );
             applied
         };
         finish(&mut wb, &applied);
@@ -1243,6 +1248,9 @@ impl Replica {
             let was = map.get(&key).map(|_| "1".to_string());
             loro(map.insert(&key, true))?;
             self.journal.record(&schema::axis_roots(&id, rows)[if shown { 1 } else { 2 }], &key, was, Some("1".into()));
+            if !shown {
+                self.pending.hid.push((id, rows, line));
+            }
         }
         Ok(by_sheet)
     }
@@ -1500,10 +1508,11 @@ impl Replica {
                     flush.formats(rows, a, b, &mut self.styles, &mut self.journal)?;
                 }
             }
-            let (typed, tiles) = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default(), &mut self.journal)?;
+            let (typed, edited, tiles) = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default(), &mut self.journal)?;
             if typed {
                 self.pending.typed.insert(id.clone());
             }
+            self.pending.edited.extend(edited.into_iter().map(|(rows, line)| (id.clone(), rows, line)));
             self.new_tiles.extend(tiles.into_iter().map(|t| (id.clone(), t)));
         }
         self.journal.mute(false);
@@ -1549,7 +1558,7 @@ fn settle(
     });
     let mut w = Writer::new(doc, host.id, fragile, journal);
     for at in write {
-        w.put(host, at, sheet.cells.get(at).map(|c| cell_text(styles, table, c, host.id, book)))?;
+        w.put(host, at, sheet.cells.get(at), |c| cell_text(styles, table, c, host.id, book))?;
     }
     Ok(w.new_tiles)
 }
@@ -1570,30 +1579,30 @@ impl Flush<'_> {
         styles: &mut Styles,
         fragile: &mut HashSet<(Line, Line)>,
         journal: &mut Journal,
-    ) -> Result<(bool, Vec<String>), Error> {
+    ) -> Result<(bool, BTreeSet<(bool, Line)>, Vec<String>), Error> {
         let id = self.host.id;
         let mut w = Writer::new(self.doc, id, fragile, journal);
         let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
         if self.edits.is_empty() {
             for at in new.cells.diff(&old.cells) {
-                w.put(self.host, at, new.cells.get(at).map(&mut text))?;
+                w.put(self.host, at, new.cells.get(at), &mut text)?;
             }
-            return Ok((w.wrote, w.new_tiles));
+            return Ok((w.wrote, w.edited, w.new_tiles));
         }
         for (at, cell) in new.cells.iter() {
             let prior = backward(at, self.edits).and_then(|p| old.cells.get(p));
             if !prior.is_some_and(|p| p == cell && cell.formula.is_none()) {
-                w.put(self.host, at, Some(text(cell)))?;
+                w.put(self.host, at, Some(cell), &mut text)?;
             }
         }
         for (q, _) in old.cells.iter() {
             if let Some(at) = forward(q, self.edits)
                 && new.cells.get(at).is_none()
             {
-                w.put(self.host, at, None)?;
+                w.put(self.host, at, None, &mut text)?;
             }
         }
-        Ok((w.wrote, w.new_tiles))
+        Ok((w.wrote, w.edited, w.new_tiles))
     }
 
     fn formats(
@@ -1686,15 +1695,29 @@ struct Writer<'a> {
     fragile: &'a mut HashSet<(Line, Line)>,
     journal: &'a mut Journal,
     wrote: bool,
+    /// The lines of the written cells that have content; `true` for a row.
+    edited: BTreeSet<(bool, Line)>,
     new_tiles: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
     fn new(doc: &'a LoroDoc, id: &'a str, fragile: &'a mut HashSet<(Line, Line)>, journal: &'a mut Journal) -> Writer<'a> {
-        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile, journal, wrote: false, new_tiles: Vec::new() }
+        Writer {
+            doc,
+            id,
+            tiles: doc.get_map(&*schema::tiles_root(id)),
+            maps: HashMap::new(),
+            fragile,
+            journal,
+            wrote: false,
+            edited: BTreeSet::new(),
+            new_tiles: Vec::new(),
+        }
     }
 
-    fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, text: Option<String>) -> Result<(), Error> {
+    fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, cell: Option<&Cell>, text: impl FnMut(&Cell) -> String) -> Result<(), Error> {
+        let content = cell.is_some_and(|c| c.formula.is_some() || c.value != Value::Empty);
+        let text = cell.map(text);
         let (Some(row), Some(col)) = (lines.rows.line_at(at.row), lines.cols.line_at(at.col)) else { return Ok(()) };
         if !self.fragile.is_empty() {
             self.fragile.remove(&(row.clone(), col.clone()));
@@ -1714,6 +1737,10 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.wrote = true;
+        if content {
+            self.edited.insert((true, row));
+            self.edited.insert((false, col));
+        }
         let raw = self.journal.stamp(text, was.as_deref());
         let done = match &raw {
             Some(text) => loro(map.insert(&key, text.as_str())),

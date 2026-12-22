@@ -1,7 +1,7 @@
 //! What a replica tells its person when two changes made at once didn't both land as their authors
 //! meant: the document kept someone else's version of a block this replica wrote, a
-//! sheet's objects hold a position or a size no line id can name while its rows or columns moved, or
-//! cells were sorted or moved while this replica typed on the sheet.
+//! sheet's objects hold a position or a size no line id can name while its rows or columns moved,
+//! cells were sorted or moved while this replica typed on the sheet, or the line it typed on went.
 //!
 //! "At the same time" is read from the document's history: a change saw another when the other is
 //! in the version it was made on. Each replica tells only of what it lost or may find moved.
@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use loro::{ContainerID, ID, LoroDoc, VersionVector};
 
+use crate::axis::Line;
 use crate::schema::{self, Root};
 
 /// Something a replica tells its person after an apply.
@@ -29,9 +30,14 @@ pub enum Notice {
     RangesMayBeOff,
     /// Someone sorted or moved cells on a sheet this person was typing on at the same time.
     CellsMoved,
+    /// Someone deleted or moved a row or column at the same time as this person changed a cell in
+    /// it. A moved line is a new one that holds what its author saw, so the change is gone from both.
+    EditGoneWithLine,
 }
 
 const RECENT: usize = 16;
+
+const RECENT_LINES: usize = 4096;
 
 #[derive(Default)]
 pub(crate) struct Pending {
@@ -39,6 +45,9 @@ pub(crate) struct Pending {
     pub lines: HashSet<String>,
     pub placed: HashSet<String>,
     pub typed: HashSet<String>,
+    /// The lines of the cells with content this replica wrote, by sheet; `true` for a row.
+    pub edited: BTreeSet<(String, bool, Line)>,
+    pub hid: Vec<(String, bool, Line)>,
 }
 
 #[derive(Default)]
@@ -48,6 +57,7 @@ pub(crate) struct Tracker {
     lines: HashMap<String, VecDeque<ID>>,
     placed: HashMap<String, VecDeque<ID>>,
     typed: HashMap<String, ID>,
+    edited: VecDeque<((String, bool, Line), ID)>,
 }
 
 fn remember(recent: &mut HashMap<String, VecDeque<ID>>, sheet: &str, id: ID) {
@@ -88,6 +98,12 @@ fn replaced(root: &str) -> Option<Notice> {
     }
 }
 
+/// Whether `peer` was the last to hide or show `line`.
+fn hid(doc: &LoroDoc, peer: u64, (sheet, rows, line): &(String, bool, Line)) -> bool {
+    let [_, shown, deleted] = schema::axis_roots(sheet, *rows);
+    [shown, deleted].iter().any(|root| doc.get_map(&**root).get_last_editor(&line.key()) == Some(peer))
+}
+
 impl Tracker {
     pub fn reset(&mut self, doc: &LoroDoc) {
         *self = Tracker { known: doc.oplog_vv(), ..Tracker::default() };
@@ -110,6 +126,12 @@ impl Tracker {
             }
             for sheet in pending.typed {
                 self.typed.insert(sheet, id);
+            }
+            let excess = pending.edited.len().saturating_sub(RECENT_LINES);
+            self.edited.extend(pending.edited.into_iter().skip(excess).map(|line| (line, id)));
+            self.edited.drain(..self.edited.len().saturating_sub(RECENT_LINES));
+            if !pending.hid.is_empty() {
+                self.edited.retain(|(line, _)| !pending.hid.contains(line));
             }
         }
         if let Some(end) = vv.get(&peer) {
@@ -147,7 +169,13 @@ impl Tracker {
         out
     }
 
-    pub fn notices(&mut self, doc: &LoroDoc, changed: &[(String, String)], drifts: impl Fn(&str) -> bool) -> BTreeSet<Notice> {
+    pub fn notices(
+        &mut self,
+        doc: &LoroDoc,
+        changed: &[(String, String)],
+        drifts: impl Fn(&str) -> bool,
+        gone: impl Fn(&(String, bool, Line)) -> bool,
+    ) -> BTreeSet<Notice> {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();
         for (root, key) in changed {
@@ -181,11 +209,20 @@ impl Tracker {
             if lines.iter().any(|s| drifts(s) && off(&self.placed, s)) || placed.iter().any(|s| drifts(s) && off(&self.lines, s)) {
                 out.insert(Notice::RangesMayBeOff);
             }
-            for s in lines {
+            for s in lines.iter().copied() {
                 remember(&mut self.lines, s, id);
             }
             for s in placed {
                 remember(&mut self.placed, s, id);
+            }
+            if !lines.is_empty() {
+                let before = self.edited.len();
+                self.edited.retain(|(line, mine)| {
+                    !(lines.contains(line.0.as_str()) && gone(line) && hid(doc, a.last.peer, line) && at_once(doc, id, *mine))
+                });
+                if self.edited.len() < before {
+                    out.insert(Notice::EditGoneWithLine);
+                }
             }
             let moves = a.message.as_deref().and_then(|m| m.strip_prefix(schema::MOVES_MESSAGE));
             if moves.is_some_and(|ids| ids.split(',').any(|s| self.typed.get(s).is_some_and(|t| at_once(doc, id, *t)))) {

@@ -1,6 +1,6 @@
 use gridcraft_core::RangeRef;
 use gridcraft_engine::UiRequest;
-use gridcraft_engine::collab::{CELLS_MOVED, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
+use gridcraft_engine::collab::{CELLS_MOVED, EDIT_GONE_WITH_LINE, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
 use gridcraft_engine::core::CellRef;
 use serde_json::{Value as Json, json};
 
@@ -446,6 +446,54 @@ fn a_sort_while_someone_types_in_the_range_tells_them() {
     same(&p);
     assert_eq!(told(&mut p[1]), vec![CELLS_MOVED.to_string()]);
     assert_eq!(told(&mut p[0]), Vec::<String>::new());
+}
+
+#[test]
+fn an_edit_on_a_line_another_deletes_or_moves_at_once_tells_its_author() {
+    for (command, params, typed) in [
+        ("home.deleteRows", json!({"rows": "2"}), "B2"),
+        ("home.deleteColumns", json!({"cols": "B"}), "B2"),
+        ("sheet.moveColumns", json!({"cols": "B:B", "before": 4}), "B2"),
+    ] {
+        for typist_first in [true, false] {
+            let mut p = room(3);
+            p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2, 3], [4, 5, 6], [7, 8, 9]]})).unwrap();
+            exchange(&mut p);
+            quiet(&mut p);
+            p[0].run(command, params.clone()).unwrap_or_else(|e| panic!("{command}: {e}"));
+            p[1].run("cell.set", json!({"cell": typed, "input": "typed"})).unwrap();
+            p[2].run("cell.set", json!({"cell": "D9", "input": "elsewhere"})).unwrap();
+            let updates: Vec<Vec<u8>> = p.iter().map(|q| q.take().expect("an update")).collect();
+            for (to, q) in p.iter_mut().enumerate() {
+                let order = if typist_first { [1, 2, 0] } else { [0, 2, 1] };
+                for from in order.into_iter().filter(|f| *f != to) {
+                    q.receive(&updates[from]);
+                }
+            }
+            same(&p);
+            assert_eq!(told(&mut p[1]), vec![EDIT_GONE_WITH_LINE.to_string()], "{command}");
+            assert_eq!(told(&mut p[0]), Vec::<String>::new(), "{command}");
+            assert_eq!(told(&mut p[2]), Vec::<String>::new(), "{command}");
+        }
+    }
+}
+
+#[test]
+fn a_line_deleted_after_its_edit_was_seen_or_by_its_editor_too_tells_no_one() {
+    let mut p = room(2);
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    exchange(&mut p);
+    quiet(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    exchange(&mut p);
+    p[1].run("cell.set", json!({"cell": "B5", "input": "typed"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "5"})).unwrap();
+    p[0].run("home.deleteRows", json!({"rows": "5"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    for q in &mut p {
+        assert_eq!(told(q), Vec::<String>::new());
+    }
 }
 
 #[test]
