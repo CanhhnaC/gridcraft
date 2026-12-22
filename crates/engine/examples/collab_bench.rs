@@ -146,8 +146,6 @@ fn main() {
     }
 }
 
-/// The document tile a cell's key lives in (`gridcraft_collab::schema`), for a sheet with no line
-/// inserted or deleted.
 fn tile(at: CellRef) -> (u32, u32) {
     (at.row / 64, at.col / 32)
 }

@@ -37,7 +37,6 @@ use gridcraft_xlsx::Format;
 
 pub const SCHEMA: u32 = gridcraft_engine::collab::SCHEMA;
 
-/// What one call may use.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// The most bytes of file or snapshot a call accepts.
@@ -53,7 +52,6 @@ impl Default for Limits {
     }
 }
 
-/// Why a call failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Error {
     UnknownFormat,
@@ -86,7 +84,6 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A file written into a room.
 pub struct Imported {
     pub snapshot: Vec<u8>,
     pub schema: u32,
@@ -154,7 +151,6 @@ pub fn import(file: &[u8], limits: &Limits) -> Result<Imported, Error> {
     })
 }
 
-/// Joins a room from its snapshot as a person does, handing the link the bytes it is given.
 fn join(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, Link), Error> {
     let link = Link::new();
     link.import(snapshot).map_err(|e| Error::Room(e.to_string()))?;

@@ -10,7 +10,7 @@
 //! - *names*: the defined names, each under its scope's sheet id and its name in lower case.
 //!
 //! The ranges inside a list entry are positions until they are encoded by id; a list entry written
-//! by someone who hadn't seen a row inserted can point at the old place (plan 5.3).
+//! by someone who hadn't seen a row inserted can point at the old place.
 //!
 //! A picture's block holds the hash of its bytes, which travel apart ([`crate::media`]): a picture
 //! moved writes its place, not its bytes.
@@ -42,19 +42,14 @@ use crate::media::Media;
 use crate::replica::lock;
 use crate::schema;
 
-/// A list entry's key and its place in the list's order.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
     pub key: String,
     pub z: f64,
 }
 
-/// The keys and places of a sheet's list entries, by field, in each list's order: what the
-/// replica last wrote or read, beside the model it synced.
 pub(crate) type ListKeys = HashMap<&'static str, Vec<Entry>>;
 
-/// Writes to one root's blocks, each only where the document holds another text, noting each
-/// write's (root, key).
 pub(crate) struct Blocks<'a> {
     pub root: String,
     pub map: LoroMap,
@@ -79,12 +74,10 @@ impl<'a> Blocks<'a> {
         Ok(())
     }
 
-    /// The block of an entry of `field` (a list's or the names'): its place and `v`.
     fn block(&self, field: &str, z: f64, v: &Json) -> String {
         Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.doc_form(field, v))])).to_string()
     }
 
-    /// `v`, an entry of `field`, as the document has it: a picture by its hash.
     fn doc_form(&self, field: &str, v: &Json) -> Json {
         lock(self.media).hashed(field, v)
     }
@@ -113,8 +106,6 @@ fn sorted(mut found: Vec<(f64, String, Json)>) -> (Vec<Json>, Vec<Entry>) {
     found.into_iter().map(|(z, key, v)| (v, Entry { key, z })).unzip()
 }
 
-/// The list fields of sheet `id` as the document has them, each in its order, with their keys. A
-/// field with no entries is left out, as the sheet's JSON leaves out an empty list.
 pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fields, ListKeys) {
     let mut found: HashMap<&'static str, Vec<(f64, String, Json)>> = HashMap::new();
     let mut media = lock(media);
@@ -134,8 +125,6 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fiel
     (fields, keys)
 }
 
-/// Writes entry `key` of list `field` as `v` at place `z`, where the document still holds `was`:
-/// an entry another replica changed since is left to the next read.
 pub(crate) fn restate(w: &mut Blocks<'_>, field: &str, key: &str, (z, v): (f64, &Json), was: &str) -> Result<(), LoroError> {
     let key = format!("{field}/{key}");
     if map_string(&w.map, &key).as_deref() != Some(was) {
@@ -149,12 +138,6 @@ fn entries(v: Option<&Json>) -> &[Json] {
     v.and_then(Json::as_array).map_or(&[], Vec::as_slice)
 }
 
-/// Writes list `field` as `new` has it. `old` is the list as this replica last synced it, `keys`
-/// its entries' keys and places. An entry keeps its key when it keeps its id, or, among those
-/// without one, when it is unchanged or in the place of one that changed; a new entry gets a key
-/// from `mint`. Entries that kept their order keep their places, so a move or an insert writes
-/// only what moved or came in, and an entry this replica didn't change is not written over what
-/// another replica wrote. Returns the new list's keys and places.
 pub(crate) fn write_list(
     w: &mut Blocks<'_>,
     field: &str,
@@ -198,9 +181,6 @@ fn id_of(v: &Json) -> Option<String> {
     v.get("id").filter(|x| x.is_number()).map(Json::to_string)
 }
 
-/// For each entry of `new`, the entry of `old` it continues: the one with its id; else, among
-/// entries without ids, an equal one in the longest run of equal entries in order, or one in the
-/// same gap between those, in turn.
 fn matched(old: &[Json], new: &[Json]) -> Vec<Option<usize>> {
     let mut assigned: Vec<Option<usize>> = vec![None; new.len()];
     let mut used = vec![false; old.len()];
@@ -234,8 +214,6 @@ fn matched(old: &[Json], new: &[Json]) -> Vec<Option<usize>> {
     assigned
 }
 
-/// The longest run of pairs (index in `a`, index in `b`), in order in both, whose items `same`
-/// calls equal. Equal ends are taken first, so an edit in one place costs only its own part.
 fn common(a: &[usize], b: &[usize], same: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
     let head = a.iter().zip(b).take_while(|(x, y)| same(**x, **y)).count();
     let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| same(**x, **y)).count();
@@ -263,9 +241,6 @@ fn common(a: &[usize], b: &[usize], same: impl Fn(usize, usize) -> bool) -> Vec<
     out
 }
 
-/// The places of a list's entries, in its new order, given the places of the entries it kept
-/// (`None` for a new one). The longest run of kept places still in order stays; the others get
-/// places spread between their neighbours', or 0, 1, 2… when the gaps are too fine to split.
 fn order(kept: &[Option<f64>]) -> Vec<f64> {
     let n = kept.len();
     let stays = increasing(kept);
@@ -300,7 +275,6 @@ fn order(kept: &[Option<f64>]) -> Vec<f64> {
     z
 }
 
-/// Which of `places` are in the longest strictly increasing run of them.
 fn increasing(places: &[Option<f64>]) -> Vec<bool> {
     let n = places.len();
     let mut best: Vec<(usize, Option<usize>)> = vec![(0, None); n];
@@ -325,7 +299,6 @@ fn increasing(places: &[Option<f64>]) -> Vec<bool> {
     stays
 }
 
-/// An attached field's entries, by cell, from the sheet's JSON of it.
 fn attached_entries(field: &str, v: Option<&Json>) -> Vec<(CellRef, Json)> {
     match v {
         Some(Json::Array(pairs)) if field == "cell_pictures" => pairs
@@ -340,7 +313,6 @@ fn attached_entries(field: &str, v: Option<&Json>) -> Vec<(CellRef, Json)> {
     }
 }
 
-/// An attached field's JSON as the sheet's JSON gives it; `None` for no entries.
 fn attached_json(field: &str, mut entries: Vec<(CellRef, Json)>) -> Option<Json> {
     if entries.is_empty() {
         return None;
@@ -357,9 +329,6 @@ fn attached_key(field: &str, lines: &SheetLines<'_>, at: CellRef) -> Option<Stri
     Some(format!("{field}/{}", schema::cell_key(&lines.rows.line_at(at.row)?, &lines.cols.line_at(at.col)?)))
 }
 
-/// Writes attached `field` of a sheet where `new` changed it since `old`, each entry under its
-/// cell's lines. An entry `old` had is deleted where `now` (its place after this flush's line
-/// edits; `None` when its line was deleted, and it goes with the line) holds none.
 pub(crate) fn write_attached(
     w: &mut Blocks<'_>,
     field: &str,
@@ -383,8 +352,6 @@ pub(crate) fn write_attached(
     Ok(())
 }
 
-/// The attached fields of sheet `lines` as the document has them, at the places their lines have
-/// now; an entry on a line that doesn't show is left out.
 pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLines<'_>) -> Fields {
     let mut found: HashMap<&'static str, Vec<(CellRef, Json)>> = HashMap::new();
     let mut media = lock(media);
@@ -397,7 +364,6 @@ pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLi
     found.into_iter().filter_map(|(field, entries)| Some((field.to_string(), attached_json(field, entries)?))).collect()
 }
 
-/// A defined name's key: its scope's sheet id (empty for the workbook) and its name in lower case.
 fn name_key(v: &Json, sheet_ids: &[String]) -> Option<String> {
     let scope = match v.get("scope") {
         Some(Json::Number(n)) => sheet_ids.get(usize::try_from(n.as_u64()?).ok()?).filter(|id| !id.is_empty())?.as_str(),
@@ -406,9 +372,6 @@ fn name_key(v: &Json, sheet_ids: &[String]) -> Option<String> {
     Some(format!("{scope}/{}", v.get("name")?.as_str()?.to_lowercase()))
 }
 
-/// Writes the defined names where `new` changed them since `old` (with `keys`, as this replica
-/// last synced them), each under its key, its scope as its sheet's id; `sheet_ids` are the
-/// sheets' ids in the model's order. Returns the names' keys and places.
 pub(crate) fn write_names(
     w: &mut Blocks<'_>,
     (old, keys): (Option<&Json>, &[Entry]),
@@ -457,9 +420,6 @@ pub(crate) fn write_names(
     Ok(out)
 }
 
-/// The defined names as the document has them, in their order, each scope as the index of its
-/// sheet in `sheet_ids`; a name whose sheet the room no longer has is left out. Returns the
-/// workbook's JSON of them (`None` for none) and their keys and places.
 pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, Vec<Entry>) {
     let mut found: Vec<(f64, String, Json)> = Vec::new();
     doc.get_map(schema::NAMES).for_each(|key, value| {
@@ -478,8 +438,6 @@ pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, 
     ((!values.is_empty()).then_some(Json::Array(values)), entries)
 }
 
-/// The ids of a sheet's objects that share one id space, by list, in order.
-/// The lists whose entries' ids share one space, in [`object_ids`]' order.
 const OBJECT_LISTS: [&str; 6] = ["charts", "images", "shapes", "tables", "slicers", "controls"];
 
 fn object_ids(s: &Sheet) -> [Vec<u32>; 6] {
@@ -508,11 +466,6 @@ fn set_object_id(s: &mut Sheet, list: usize, at: usize, id: u32) {
     }
 }
 
-/// Gives each object that shares its id or its table's name with one before it (in sheet order,
-/// then list order) a free one: two replicas that add an object at once both take the same next
-/// id, and the document keeps both. The objects' ids share one space, pivots' another. Every
-/// replica reading the same document gives the same. Returns the entries it changed: (sheet index,
-/// list, place in the list).
 pub(crate) fn repair_ids(wb: &mut Workbook) -> Vec<(usize, &'static str, usize)> {
     let mut seen: HashSet<u32> = HashSet::new();
     let mut twice: Vec<(usize, usize, usize)> = Vec::new();

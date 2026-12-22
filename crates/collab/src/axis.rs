@@ -1,4 +1,4 @@
-//! The order of a sheet's rows, or of its columns: option B of the plan (5.2).
+//! The order of a sheet's rows, or of its columns.
 //!
 //! Every line has an id that is the same on every replica. The original lines are implicit: line
 //! `i` of the workbook a room started from is `Orig(i)`, and nothing stores it. A line inserted later
@@ -16,7 +16,7 @@
 //! The sheet shows the first [`Axis::window`] visible lines; the original lines go on past the end
 //! of the sheet, so a deleted line leaves a fresh one at the bottom as a spreadsheet does.
 //!
-//! What two edits made at once give, once both replicas have both (R7; each rule has a test in the
+//! What two edits made at once give, once both replicas have both (each rule has a test in the
 //! engine's `collab_structure` tests; objects, comments and names: see [`crate::blocks`]):
 //!
 //! | At once | Result |
@@ -32,18 +32,12 @@
 //! | a merge, rule, table or object written while lines move | kept where it was written: these fields are positional; every replica that sees both is told |
 //! | a comment, link or cell picture on a moved line | it follows its line, or goes with a deleted one |
 //! | a line edit on a sheet another deletes | the sheet goes, with the edit |
-//!
-//! A formula range whose end line was deleted keeps naming that line in the document. The engine
-//! has already moved the end in, so a line inserted next to it later can read otherwise than the
-//! engine's edit gives: replicas keep such forms as fragile and check them on every line change
-//! (see the replica).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
 
-/// A line's id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Line {
     Orig(u32),
@@ -58,7 +52,6 @@ impl Line {
         }
     }
 
-    /// `None` for text no replica writes as a line id.
     pub(crate) fn parse(key: &str) -> Option<Line> {
         if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
             return key.parse().ok().map(Line::Orig);
@@ -71,7 +64,6 @@ impl Line {
 
 const HEAD: &str = "^";
 
-/// Where an inserted line went: after `after` (`None` for the top), with timestamp `ts`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Record {
     pub after: Option<Line>,
@@ -93,16 +85,8 @@ impl Record {
 
 #[derive(Clone, Debug)]
 enum Run {
-    /// Original lines `start..end`, all deleted or all not.
-    Orig {
-        start: u32,
-        end: u32,
-        visible: bool,
-    },
-    New {
-        id: Arc<str>,
-        visible: bool,
-    },
+    Orig { start: u32, end: u32, visible: bool },
+    New { id: Arc<str>, visible: bool },
 }
 
 impl Run {
@@ -115,7 +99,6 @@ impl Run {
     }
 }
 
-/// One axis of one sheet: the records, the shown and deleted marks, and the order they give.
 #[derive(Clone, Debug)]
 pub(crate) struct Axis {
     window: u32,
@@ -123,12 +106,9 @@ pub(crate) struct Axis {
     shown: HashSet<Arc<str>>,
     deleted: HashSet<Line>,
     runs: Vec<Run>,
-    /// Visible lines before each run.
     before: Vec<u64>,
-    /// The runs of original lines, by their first line.
     origs: Vec<(u32, usize)>,
     news: HashMap<Arc<str>, usize>,
-    /// The original line each inserted line descends from (0 for one inserted at the top).
     roots: HashMap<Arc<str>, u32>,
     max_ts: u64,
 }
@@ -172,7 +152,6 @@ impl Axis {
         }
     }
 
-    /// Works out the order again after records or marks changed.
     pub(crate) fn rebuild(&mut self) {
         let mut children: HashMap<Option<Line>, Vec<(u64, Arc<str>)>> = HashMap::new();
         for (id, r) in &self.records {
@@ -221,7 +200,6 @@ impl Axis {
         }
     }
 
-    /// The original line `line` descends from: where its cells are kept ([`crate::schema`]).
     pub(crate) fn root(&self, line: &Line) -> u32 {
         match line {
             Line::Orig(i) => *i,
@@ -234,7 +212,6 @@ impl Axis {
         (index < self.before[i] + self.runs[i].visible_len()).then_some(i)
     }
 
-    /// The visible line at `index`, on the sheet or past its end.
     pub(crate) fn line_at(&self, index: u32) -> Option<Line> {
         let i = self.run_at(u64::from(index))?;
         match &self.runs[i] {
@@ -254,15 +231,12 @@ impl Axis {
         }
     }
 
-    /// How many visible lines come before `line`, and whether it shows itself; `None` for a line
-    /// this replica has no record of.
     pub(crate) fn slot(&self, line: &Line) -> Option<(u64, bool)> {
         let (run, offset) = self.run_of(line)?;
         let visible = self.runs[run].visible_len() > 0;
         Some((self.before[run] + if visible { offset } else { 0 }, visible))
     }
 
-    /// The index of `line` when it shows on the sheet.
     pub(crate) fn index_of(&self, line: &Line) -> Option<u32> {
         match self.slot(line)? {
             (at, true) if at < u64::from(self.window) => Some(at as u32),
@@ -270,8 +244,6 @@ impl Axis {
         }
     }
 
-    /// The records for `count` lines inserted at `index`, each after the one before; `mint` names
-    /// each new line.
     pub(crate) fn plan_insert(&self, index: u32, count: u32, mut mint: impl FnMut() -> Arc<str>) -> Vec<(Arc<str>, Record)> {
         let mut after = index.checked_sub(1).and_then(|i| self.line_at(i));
         let ts = self.max_ts + 1;
@@ -285,7 +257,6 @@ impl Axis {
             .collect()
     }
 
-    /// The `count` visible lines from `index`.
     pub(crate) fn lines(&self, index: u32, count: u32) -> Vec<Line> {
         (index..index.saturating_add(count)).filter_map(|i| self.line_at(i)).collect()
     }
@@ -294,9 +265,6 @@ impl Axis {
         self.shown.iter().filter(|id| self.records.contains_key(*id) && !self.deleted.contains(&Line::New((*id).clone()))).cloned().collect()
     }
 
-    /// The edits that turn this order into `new`'s on the sheet: the lines that stopped showing
-    /// deleted from the last up, then the lines that started showing inserted from the first down.
-    /// Lines that show in both keep their order (records never go away), so this is all it takes.
     pub(crate) fn edits_to(&self, new: &Axis, axis: EditAxis) -> Vec<Edit> {
         let (old_new, new_new) = (self.visible_new(), new.visible_new());
         let mut gone: Vec<u32> = Vec::new();
@@ -327,10 +295,6 @@ impl Axis {
         edits
     }
 
-    /// The lines on the sheet that weren't in `before` and that `before` already knew of: lines no
-    /// longer deleted, inserted lines shown again, and lines a delete brought up from past the end.
-    /// Only these can have cells the document kept while they were away; a line new to `before`
-    /// has only the cells that came with it.
     pub(crate) fn returned(&self, before: &Axis) -> Vec<Line> {
         let mut out: Vec<Line> = before.deleted.difference(&self.deleted).filter(|l| self.index_of(l).is_some()).cloned().collect();
         for id in self.visible_new() {
@@ -353,7 +317,6 @@ impl Axis {
     }
 }
 
-/// Consecutive indexes as `(first, count)`: `down` takes them from the last up.
 fn runs(sorted: &[u32], down: bool) -> Vec<(u32, u32)> {
     let mut out: Vec<(u32, u32)> = Vec::new();
     for &i in sorted {
@@ -373,7 +336,6 @@ struct Builder<'a> {
     axis: &'a Axis,
     children: &'a HashMap<Option<Line>, Vec<(u64, Arc<str>)>>,
     runs: Vec<Run>,
-    /// The inserted lines placed so far, each with the original line it descends from.
     reached: HashMap<Arc<str>, u32>,
 }
 
@@ -407,8 +369,6 @@ impl Builder<'_> {
         }
     }
 
-    /// `id` and every line inserted after it, depth first; a line already placed is skipped, so a
-    /// hostile cycle of records ends.
     fn subtree(&mut self, id: Arc<str>, root: u32) {
         let mut stack: Vec<Arc<str>> = vec![id];
         while let Some(id) = stack.pop() {
@@ -424,8 +384,6 @@ impl Builder<'_> {
     }
 }
 
-/// The document side of one axis: the records, the lines marked shown and the lines marked
-/// deleted, each a root map ([`crate::schema`]).
 pub(crate) struct Maps {
     pub records: loro::LoroMap,
     pub shown: loro::LoroMap,
@@ -438,7 +396,6 @@ impl Maps {
         Maps { records: doc.get_map(&*records), shown: doc.get_map(&*shown), deleted: doc.get_map(&*deleted) }
     }
 
-    /// The axis as the document has it; a damaged entry is left out.
     pub(crate) fn read(&self, window: u32) -> Axis {
         let mut a = Axis::new(window);
         self.records.for_each(|key, value| {
@@ -508,7 +465,6 @@ mod tests {
         (0..WINDOW).filter_map(|i| a.line_at(i)).collect()
     }
 
-    /// The lines both orders show, in each one's order, must be the same list.
     fn assert_stable(before: &[Line], after: &[Line], what: &str) {
         let (b, a): (HashSet<&Line>, HashSet<&Line>) = (before.iter().collect(), after.iter().collect());
         let kept_before: Vec<&Line> = before.iter().filter(|l| a.contains(l)).collect();
@@ -516,9 +472,6 @@ mod tests {
         assert_eq!(kept_before, kept_after, "{what}: lines changed order");
     }
 
-    /// `edits_to` replayed on the old order (new lines taken from the new order) gives the new one.
-    /// As on a sheet, a delete leaves fresh lines at the bottom; which lines they are is the
-    /// document's business, since nothing is in them yet.
     fn assert_edits(old: &Axis, new: &Axis, what: &str) {
         let mut lines: Vec<Option<Line>> = order(old).into_iter().map(Some).collect();
         let target = order(new);
@@ -637,11 +590,6 @@ mod tests {
         }
     }
 
-    /// R11: the order is the same on every replica once they have the same records and marks;
-    /// an insert or delete does at its replica exactly what was asked; no two lines ever swap; and
-    /// the edits an apply derives turn one order into the next. Runs inserts at one place at once,
-    /// inserts after lines another replica deleted or inserted, inserts of several lines, and
-    /// undone inserts and deletes.
     #[test]
     fn the_order_converges_and_keeps_every_intent() {
         let seeds = std::env::var("GRIDCRAFT_AXIS_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(40u64);

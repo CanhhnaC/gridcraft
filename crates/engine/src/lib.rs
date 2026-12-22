@@ -114,8 +114,6 @@ struct OpenGroup {
     /// Where the recording was when the group began (`None` when nothing was recording): a
     /// rollback takes back the steps recorded since, as it takes back their edits.
     recorded: Option<(u64, u64)>,
-    /// How many line edits and cell moves the document had logged for co-editing when the group
-    /// began.
     line_edits: (usize, usize),
 }
 
@@ -703,8 +701,6 @@ pub struct Session {
     /// Cells an apply read again from the document because the engine's own edit for another
     /// replica's lines left them other than the document reads (`Applied::redecoded`), in all.
     pub collab_redecoded: usize,
-    /// Rows and columns other co-editors inserted or deleted while a cell was being edited, for
-    /// the host to move the draft with ([`Session::collab_take_moved`]).
     collab_moved: Vec<collab::Moved>,
 }
 

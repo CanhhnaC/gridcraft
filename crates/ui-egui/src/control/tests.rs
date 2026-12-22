@@ -1149,7 +1149,6 @@ fn a_draft_whose_sheet_is_deleted_is_dropped_with_a_message() {
     }
 }
 
-/// `app`'s workbook seeded into a room, with another session that joined it and its link.
 fn co_edited(app: &mut SheetApp) -> (gridcraft_engine::Session, gridcraft_engine::collab::Link) {
     let mine = gridcraft_engine::collab::Link::new();
     app.session.collab_seed(mine.clone()).expect("seed");
@@ -1160,7 +1159,6 @@ fn co_edited(app: &mut SheetApp) -> (gridcraft_engine::Session, gridcraft_engine
     (other, theirs)
 }
 
-/// Runs `command` in the other session and hands its update to `app`, as the host does.
 fn arrives(app: &mut SheetApp, (other, theirs): &mut (gridcraft_engine::Session, gridcraft_engine::collab::Link), command: &str, params: Json) {
     other.execute(command, params).expect(command);
     let doc = app.session.active().expect("a workbook").uid;

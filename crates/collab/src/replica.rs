@@ -1,10 +1,6 @@
 //! A workbook's replica: the Loro document and the "synced" workbook, the model as it was when the
 //! document last matched it. A flush writes what the model changed since then; an apply reads what
 //! imports changed and edits the model.
-//!
-//! Cells, line formats and formula references are keyed by line ids ([`crate::axis`]), so rows and
-//! columns inserted or deleted are written as what they are: the cells they move keep their keys,
-//! and an apply makes the same edit with the engine, then reads again what only the document knows.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -193,12 +189,9 @@ struct Inbox {
     formats: BTreeMap<(String, bool), BTreeSet<String>>,
     cells: BTreeMap<(String, (u32, u32)), BTreeSet<String>>,
     cell_count: usize,
-    /// Fields of sheets kept one entry each whose entries changed, by sheet id.
     entries: BTreeMap<String, BTreeSet<&'static str>>,
     names: bool,
-    /// The blocks and fields imports changed, (root, key), for [`Tracker::notices`].
     changed: Vec<(String, String)>,
-    /// Takes this replica's own changes too: an undo's, which the model takes as an import's.
     local: bool,
 }
 
@@ -287,19 +280,13 @@ pub struct Applied {
     /// Formulas the engine's edit left other than the document reads them now; each was set to
     /// what the document gives.
     pub redecoded: usize,
-    /// What to tell the person about changes made at once ([`crate::conflict`]).
     pub notices: BTreeSet<Notice>,
 }
 
-/// The sheets an apply moved lines in, by id: their lines before, and the edits that moved them.
 type Moved = HashMap<String, (Lines, Vec<Edit>)>;
 
-/// The cells whose formula's document form is fragile ([`crate::formula`]), by sheet id, each by
-/// its row and column. Only a form read from the document can be: a flush writes forms that name
-/// lines that show.
 type Fragile = HashMap<String, HashSet<(Line, Line)>>;
 
-/// Keeps `fragile` up to date with what was just read or written at `(row, col)` of sheet `id`.
 fn note(fragile: &mut Fragile, id: &str, at: (&Line, &Line), is: bool) {
     if is {
         fragile.entry(id.to_string()).or_default().insert((at.0.clone(), at.1.clone()));
@@ -308,7 +295,6 @@ fn note(fragile: &mut Fragile, id: &str, at: (&Line, &Line), is: bool) {
     }
 }
 
-/// One sheet's rows and columns ([`crate::axis`]).
 #[derive(Clone, Debug)]
 struct Lines {
     rows: Axis,
@@ -329,12 +315,10 @@ impl Lines {
     }
 }
 
-/// The sheets of `wb` the room knows, as (room id, name) in tab order.
 fn sheet_names(ids: &HashMap<u64, String>, wb: &Workbook) -> Vec<(String, String)> {
     wb.sheets.iter().filter_map(|s| Some((ids.get(&s.uid.get())?.clone(), s.name.clone()))).collect()
 }
 
-/// Each sheet's id in the model's order, empty for one the room doesn't have yet.
 fn model_ids(ids: &HashMap<u64, String>, wb: &Workbook) -> Vec<String> {
     wb.sheets.iter().map(|s| ids.get(&s.uid.get()).cloned().unwrap_or_default()).collect()
 }
@@ -350,14 +334,12 @@ fn book<'a>(names: &'a [(String, String)], lines: impl Fn(&str) -> Option<&'a Li
     Book { sheets }
 }
 
-/// The document text of `cell` on sheet `id`.
 fn cell_text(styles: &mut Styles, table: &StyleTable, cell: &Cell, id: &str, book: &Book<'_>) -> String {
     let style = styles.name(table, cell.style);
     let host = book.sheets.iter().find(|s| s.id == id);
     cells::encode(cell, style.as_ref().map(|n| n.key.as_str()), |f| f.with_expr(|e| formula::encode(&f.text, Some(e), host?, book)).flatten())
 }
 
-/// The line edits among `edits`: (rows, at, count, insert).
 fn line_edit(e: &Edit) -> Option<(bool, u32, u32, bool)> {
     match e {
         Edit::Insert { axis, at, count } => Some((*axis == EditAxis::Rows, *at, *count, true)),
@@ -370,8 +352,6 @@ fn with_line(at: CellRef, rows: bool, v: u32) -> CellRef {
     if rows { CellRef::new(v, at.col) } else { CellRef::new(at.row, v) }
 }
 
-/// Where the cell at `at` goes through `edits`; `None` once a line it is on is deleted or pushed off
-/// the sheet.
 fn forward(at: CellRef, edits: &[Edit]) -> Option<CellRef> {
     let mut at = at;
     for (rows, start, count, insert) in edits.iter().filter_map(line_edit) {
@@ -393,7 +373,6 @@ fn forward(at: CellRef, edits: &[Edit]) -> Option<CellRef> {
     Some(at)
 }
 
-/// Where the cell now at `at` was before `edits`; `None` for one on a line they inserted.
 fn backward(at: CellRef, edits: &[Edit]) -> Option<CellRef> {
     let mut at = at;
     for (rows, start, count, insert) in edits.iter().rev().filter_map(line_edit) {
@@ -423,17 +402,12 @@ pub struct Replica {
     written_styles: HashSet<String>,
     lines: HashMap<String, Lines>,
     fragile: Fragile,
-    /// The keys and places of each sheet's list entries, by sheet id, beside `synced`.
     keys: HashMap<String, ListKeys>,
-    /// The keys and places of the defined names, beside `synced`.
     name_keys: Vec<Entry>,
     next_entry: u64,
-    /// The entries whose id or name the last read changed from the document's, to write back.
     restate: Vec<Restate>,
-    /// Tiles this flush put cells in that the document hadn't recorded, by sheet id.
     new_tiles: Vec<(String, String)>,
     undo: UndoManager,
-    /// The label of the step a flush commits, or an undo or redo performs.
     step: Arc<Mutex<LoroValue>>,
     tracker: Tracker,
     pending: Pending,
@@ -441,8 +415,6 @@ pub struct Replica {
     events: Option<loro::Subscription>,
 }
 
-/// A list entry a read gave another id or name than the document's: its sheet's id, its list, its
-/// key, and its block as the document had it.
 struct Restate {
     sheet: String,
     field: &'static str,
@@ -612,8 +584,6 @@ impl Replica {
         Ok(Some((self.synced.clone(), label)))
     }
 
-    /// Writes the ids and table names the last read repaired, as the synced model has them, in a
-    /// commit of their own: the document then holds them, and no later change moves them.
     fn write_back(&mut self) -> Result<(), Error> {
         if self.restate.is_empty() {
             return Ok(());
@@ -638,8 +608,6 @@ impl Replica {
         Ok(())
     }
 
-    /// Gives entries that share an id or a table's name each their own ([`blocks::repair_ids`]),
-    /// noting which to write back. Returns whether it changed any.
     fn repair(&mut self, wb: &mut Workbook) -> bool {
         let changed = blocks::repair_ids(wb);
         let doc = &self.link.doc;
@@ -867,8 +835,6 @@ impl Replica {
         applied
     }
 
-    /// Takes the line formats `keys` of one axis of sheet `id` into `wb`; returns whether it has
-    /// the sheet.
     fn apply_formats(&mut self, doc: &LoroDoc, wb: &mut Workbook, id: &str, rows: bool, keys: &BTreeSet<String>) -> bool {
         let (Some(si), Some(lines)) = (self.index_of(wb, id), self.lines.get(id)) else { return false };
         let axis = lines.axis(rows);
@@ -888,17 +854,12 @@ impl Replica {
         true
     }
 
-    /// Whether the room lists again a sheet it had deleted (an undone delete): formulas elsewhere
-    /// that name it by id read again as references to it, and only reading the whole document finds
-    /// them. A sheet new to the room comes with its name in the same update; one this replica had
-    /// is known by its lines.
     fn sheet_returned(&self, doc: &LoroDoc, wb: &Workbook, inbox: &Inbox) -> bool {
         let here: HashSet<&String> = wb.sheets.iter().filter_map(|s| self.ids.get(&s.uid.get())).collect();
         let named = |id: &String| inbox.sheet_keys.get(id).is_some_and(|keys| keys.contains(NAME_KEY));
         sheet_ids(doc).iter().any(|id| !here.contains(id) && (self.lines.contains_key(id) || !named(id)))
     }
 
-    /// Takes the room's sheet list and names into `wb`, reading the sheets it doesn't have yet.
     fn apply_sheet_list(&mut self, doc: &LoroDoc, wb: &mut Workbook, loaded: &mut HashSet<String>) {
         let active = wb.sheets.get(wb.active_sheet()).map(|s| (s.uid.get(), wb.active_sheet()));
         let by_id: HashMap<String, Arc<Sheet>> = wb.sheets.iter().filter_map(|s| Some((self.ids.get(&s.uid.get())?.clone(), s.clone()))).collect();
@@ -936,10 +897,6 @@ impl Replica {
         wb.set_active_sheet(at);
     }
 
-    /// Makes the rows and columns other replicas inserted or deleted with `structural`, then reads
-    /// again what positions alone don't carry: each such sheet's other fields and line formats, and
-    /// the cells of lines that came back. Returns those sheets with their lines before; `None` when
-    /// the engine refused an edit.
     fn apply_lines(
         &mut self,
         doc: &LoroDoc,
@@ -988,12 +945,6 @@ impl Replica {
         Some(moved)
     }
 
-    /// Reads again from the document every cell the apply may have left other than the document
-    /// gives it: formula and Python cells the engine's edits rewrote, formulas whose references
-    /// name sheets or lines other replicas renamed, deleted or moved (`before`: the model and its
-    /// sheet names before), and the cells whose form is fragile. The document's form is what
-    /// counts; the engine's rewrite stands where they agree. Returns how many cells the document
-    /// changed.
     fn redecode(&mut self, doc: &LoroDoc, (was, old_names): &(Workbook, Vec<(String, String)>), wb: &mut Workbook, moved: &Moved) -> usize {
         let names = sheet_names(&self.ids, wb);
         let lines = &self.lines;
@@ -1082,10 +1033,6 @@ impl Replica {
         id
     }
 
-    /// Writes the lines `edits` insert and delete. The records of inserted lines go in a commit of
-    /// their own, which undo leaves alone; the marks that show or delete lines go in the flush's
-    /// commit, so an undo of it hides and brings back the same lines. Returns the line edits by
-    /// sheet uid.
     fn write_lines(&mut self, doc: &LoroDoc, new: &Workbook, edits: &[(u64, Edit)]) -> Result<HashMap<u64, Vec<Edit>>, Error> {
         let kept: HashSet<u64> = new.sheets.iter().map(|s| s.uid.get()).collect();
         let peer = self.link.peer();
@@ -1166,8 +1113,6 @@ impl Replica {
         Ok(names)
     }
 
-    /// Writes the styles and tiles this flush used that the document lacks, in a commit no undo
-    /// removes: another replica's cells may use a style or a tile this one wrote first.
     fn write_records(&mut self, doc: &LoroDoc) -> Result<(), Error> {
         let styles_map = doc.get_map(schema::STYLES);
         let mut wrote = false;
@@ -1191,8 +1136,6 @@ impl Replica {
         Ok(())
     }
 
-    /// Writes the workbook fields `keys`, the defined names one each, after the sheets: a name
-    /// keeps its scope by the id of its sheet, which a new sheet gets as the sheets are written.
     fn write_workbook(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, keys: &[&str]) -> Result<(), Error> {
         let json = fields::workbook_json(new);
         let whole: Vec<&str> = keys.iter().copied().filter(|k| *k != NAMES_FIELD).collect();
@@ -1206,11 +1149,6 @@ impl Replica {
         Ok(())
     }
 
-    /// Writes the sheet list as `new` changed it since `old`, minting ids for new sheets. The
-    /// document may already hold imports the model hasn't taken, so only what this replica did is
-    /// written: a sheet another replica deleted stays deleted, and a sheet keeps its place in the
-    /// list unless this replica moved it. Returns the sheets written whole and whether the list or
-    /// a name changed.
     fn write_sheet_list(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook) -> Result<(HashSet<u64>, bool), Error> {
         let old_by_uid: HashMap<u64, &Arc<Sheet>> = old.sheets.iter().map(|s| (s.uid.get(), s)).collect();
         let new_uids: HashSet<u64> = new.sheets.iter().map(|s| s.uid.get()).collect();
@@ -1267,10 +1205,6 @@ impl Replica {
         Ok((fresh, names))
     }
 
-    /// Writes the sheets `new` changed since `old`: the list, then each sheet's name, fields, line
-    /// formats and cells. A cell or line format is written where the document holds other than
-    /// `new` gives: the document may hold imports the model hasn't taken, and a formula's form there
-    /// may have been written with other sheet names than this replica has.
     fn write_sheets(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, edits: &HashMap<u64, Vec<Edit>>) -> Result<bool, Error> {
         let (fresh, mut names) = self.write_sheet_list(doc, old, new)?;
         let old_by_uid: HashMap<u64, &Arc<Sheet>> = old.sheets.iter().map(|s| (s.uid.get(), s)).collect();
@@ -1347,10 +1281,6 @@ impl Replica {
     }
 }
 
-/// After this replica moved lines: writes `sheet`'s cells whose fragile form now reads other than
-/// the model has them, as the model has them. The engine's edit is what this replica did, so its
-/// result stands; a form that still reads the same stays (fragile while it names a hidden line).
-/// Returns the tiles it put cells in that the document hadn't recorded.
 fn settle(
     doc: &LoroDoc,
     (host, book): (&SheetLines<'_>, &Book<'_>),
@@ -1384,7 +1314,6 @@ fn settle(
     Ok(w.new_tiles)
 }
 
-/// A flush of one sheet: its lines now, the workbook's, its styles, and the line edits made on it.
 struct Flush<'a> {
     doc: &'a LoroDoc,
     host: &'a SheetLines<'a>,
@@ -1394,10 +1323,6 @@ struct Flush<'a> {
 }
 
 impl Flush<'_> {
-    /// Writes the cells that changed since `old`. With no line edits the store's own diff gives
-    /// them; otherwise every cell is checked but one that only moved, which keeps its key.
-    /// Returns whether it wrote any, and the tiles it put cells in that the document hadn't
-    /// recorded.
     fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles, fragile: &mut HashSet<(Line, Line)>) -> Result<(bool, Vec<String>), Error> {
         let id = self.host.id;
         let mut w = Writer::new(self.doc, id, fragile);
@@ -1424,9 +1349,6 @@ impl Flush<'_> {
         Ok((w.wrote, w.new_tiles))
     }
 
-    /// Writes the line formats of one axis that changed from `old` to `new`, by line. After line
-    /// edits every format is checked, and a line deleted keeps its format in the document for an
-    /// undo to bring back.
     fn formats(&self, rows: bool, old: &BTreeMap<u32, LineInfo>, new: &BTreeMap<u32, LineInfo>, styles: &mut Styles) -> Result<(), Error> {
         let axis = if rows { self.host.rows } else { self.host.cols };
         let map = self.doc.get_map(&*schema::format_root(self.host.id, rows));
@@ -1464,8 +1386,6 @@ impl Flush<'_> {
     }
 }
 
-/// Reads into `sheet` the cells of the lines that came back to it (`back`: rows, columns), from the
-/// tiles they can be in.
 fn read_returned(
     doc: &LoroDoc,
     (host, book): (&SheetLines<'_>, &Book<'_>),
@@ -1499,8 +1419,6 @@ fn read_returned(
     );
 }
 
-/// The undo manager of a replica's document: a step per commit of origin [`LOCAL_ORIGIN`], each
-/// labelled with `step` as it was when the step was made.
 fn undo_manager(doc: &LoroDoc, step: &Arc<Mutex<LoroValue>>) -> UndoManager {
     let mut undo = UndoManager::new(doc);
     undo.set_merge_interval(0);
@@ -1513,17 +1431,13 @@ fn undo_manager(doc: &LoroDoc, step: &Arc<Mutex<LoroValue>>) -> UndoManager {
     undo
 }
 
-/// Where a flush puts one sheet's cells: its tiles, each map got once.
 struct Writer<'a> {
     doc: &'a LoroDoc,
     id: &'a str,
     tiles: LoroMap,
     maps: HashMap<(u32, u32), LoroMap>,
-    /// The sheet's cells whose form is fragile: a cell put here no longer is.
     fragile: &'a mut HashSet<(Line, Line)>,
-    /// Whether a cell was written.
     wrote: bool,
-    /// Tiles a cell was put in that the document hasn't recorded.
     new_tiles: Vec<String>,
 }
 
@@ -1561,10 +1475,6 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Takes from the document every field of `wb` and its sheets that differs from it: the engine's
-/// edit for another replica's lines rewrote references and moved what sits on the sheets, and
-/// where the document holds other (a field written by someone who hadn't seen those lines), it is
-/// what counts. Returns whether macros changed.
 fn fields_from_doc(
     (doc, media): (&LoroDoc, &Mutex<Media>),
     wb: &mut Workbook,
@@ -1593,7 +1503,6 @@ fn fields_from_doc(
     keys.contains(&"macros")
 }
 
-/// Whether two fields' JSON say the same: a field left out says what an empty list or map does.
 fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
     let empty = |v: Option<&Json>| match v {
         None => true,
@@ -1604,8 +1513,6 @@ fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
     a == b || (empty(a) && empty(b))
 }
 
-/// Sheet `host`'s rest fields as the document has them, whole or one entry each, and the keys of
-/// its list entries.
 fn sheet_fields(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>) -> (Fields, ListKeys) {
     let mut crdt = read_fields(&doc.get_map(&*schema::sheet_root(host.id)));
     crdt.retain(|k, _| fields::kept_whole(k));
@@ -1615,8 +1522,6 @@ fn sheet_fields(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>) -> (
     (crdt, keys)
 }
 
-/// The workbook's fields as the document has them, the defined names one each with their scopes
-/// as indexes into `sheet_ids`, and the names' keys.
 fn workbook_fields(doc: &LoroDoc, sheet_ids: &[String]) -> (Fields, Vec<Entry>) {
     let mut crdt = read_fields(&doc.get_map(schema::WORKBOOK));
     crdt.remove(NAMES_FIELD);
@@ -1627,7 +1532,6 @@ fn workbook_fields(doc: &LoroDoc, sheet_ids: &[String]) -> (Fields, Vec<Entry>) 
     (crdt, keys)
 }
 
-/// The room's sheets, (id, name) in tab order.
 fn room_names(doc: &LoroDoc) -> Vec<(String, String)> {
     let ids = sheet_ids(doc);
     let names = display_names(&ids.iter().map(|id| sheet_name(doc, id)).collect::<Vec<_>>());
@@ -1658,7 +1562,6 @@ fn longest_common(a: &[u64], b: &[u64]) -> HashSet<u64> {
     out
 }
 
-/// Writes the fields `keys` of `json` whole, each where the document holds another text.
 fn put(w: &mut Blocks<'_>, keys: &[&str], json: &Fields) -> Result<(), Error> {
     for key in keys {
         loro(w.put(key, json.get(*key).map(Json::to_string)))?;
@@ -1730,9 +1633,6 @@ pub(crate) fn display_names(raw: &[Option<String>]) -> Vec<String> {
         .collect()
 }
 
-/// The cell `text` gives at `at` on sheet `host`, and whether its formula's form is fragile. A
-/// legacy array's range is kept by its size: it starts at the cell that holds it, wherever its
-/// lines have gone.
 fn cell_from(
     text: &str,
     (at, host): (CellRef, Option<&SheetLines<'_>>),
@@ -1771,7 +1671,6 @@ fn cell_from(
     ((!cell.is_blank()).then_some(cell), fragile)
 }
 
-/// Whether two cells hold the same as the document keeps it: a formula's result is not compared.
 fn same_cell(a: Option<&Cell>, b: Option<&Cell>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1785,8 +1684,6 @@ fn same_cell(a: Option<&Cell>, b: Option<&Cell>) -> bool {
     }
 }
 
-/// Where the cell keyed `key` in `tile` shows; `None` when one of its lines doesn't, or the key
-/// belongs in another tile.
 fn located(host: &SheetLines<'_>, key: &str, tile: (u32, u32)) -> Option<CellRef> {
     let (row, col) = schema::parse_cell_key(key)?;
     if schema::tile_of((host.rows.root(&row), host.cols.root(&col))) != tile {
@@ -1809,9 +1706,6 @@ fn read_formats(doc: &LoroDoc, id: &str, rows: bool, axis: &Axis, table: &mut St
     out
 }
 
-/// Reads the cells of `tiles` on sheet `host` that `wanted` picks by their lines, at the places
-/// those lines have now, and hands each to `put` with its lines (`None` for one that doesn't read,
-/// and whether its formula's form is fragile).
 fn read_cells(
     doc: &LoroDoc,
     host: &SheetLines<'_>,
@@ -1842,8 +1736,6 @@ fn tiles_of(doc: &LoroDoc, id: &str) -> Vec<(u32, u32)> {
     tiles
 }
 
-/// Sheet `host` as the document has it, over `base`'s identity and view state, with the cells whose
-/// formula's form is fragile and the keys of its list entries.
 fn read_sheet(
     (doc, media): (&LoroDoc, &Mutex<Media>),
     host: &SheetLines<'_>,

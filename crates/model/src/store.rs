@@ -27,18 +27,15 @@ fn has_value(cell: &Cell) -> bool {
     cell.has_content()
 }
 
-/// One row's cells, col → cell.
 type Row = Arc<BTreeMap<u32, Cell>>;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Band {
-    /// row → its cells
     rows: BTreeMap<u32, Row>,
     #[serde(skip)]
     journal: Journal,
 }
 
-/// Writes a band's journal holds before it starts over; a copy that far behind is compared whole.
 const JOURNAL_LIMIT: usize = 256;
 
 static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
@@ -47,9 +44,6 @@ fn stamp() -> u64 {
     NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
 }
 
-/// The cells written to a band since it was made or its journal started over, each with a stamp
-/// unique in the process. A copy of the band keeps the journal and records its own writes after
-/// it, so two copies that took different writes differ at the first entry they don't share.
 #[derive(Clone, Debug)]
 struct Journal {
     lineage: u64,
@@ -62,7 +56,6 @@ impl Default for Journal {
     }
 }
 
-/// Bands are equal by their cells; the journal is how they got there.
 impl PartialEq for Journal {
     fn eq(&self, _: &Self) -> bool {
         true
@@ -77,7 +70,6 @@ impl Journal {
         self.writes.push((stamp(), at));
     }
 
-    /// The writes `self` has after `older`'s, when `self` is `older` with more writes.
     fn after<'a>(&'a self, older: &Journal) -> Option<&'a [(u64, CellRef)]> {
         let n = older.writes.len();
         if self.lineage != older.lineage || self.writes.len() < n {

@@ -1,5 +1,3 @@
-//! A workbook file into a room's snapshot and back, as collab-server runs them.
-
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,8 +17,6 @@ fn read(file: &[u8]) -> Workbook {
     io::open_bytes("book.xlsx", file).expect("a workbook").0
 }
 
-/// What a workbook file is once saved again without a room, to compare with what comes back
-/// through one: both are read from a file GridCraft wrote.
 fn saved_again(file: &[u8]) -> View {
     View::of(&read(&xlsx(&read(file))))
 }

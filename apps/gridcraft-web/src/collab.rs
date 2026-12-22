@@ -70,7 +70,6 @@ const PRESENCE_CHANGE: &str = "gridcraft:collab-presence-change";
 const STOPPED: &str = "gridcraft:collab-stopped";
 const MEDIA: &str = "gridcraft:collab-media";
 
-/// The largest picture taken from the page, refused before it is copied.
 const MAX_MEDIA_BYTES: usize = 64 << 20;
 
 #[derive(Default)]
@@ -84,9 +83,7 @@ struct State {
     peers: BTreeMap<u64, Peer>,
     told_local: bool,
     told_stopped: bool,
-    /// Pictures' bytes taken from the document's link for the page to upload.
     uploads: Vec<(String, std::sync::Arc<Vec<u8>>)>,
-    /// The pictures without bytes the page was last told of.
     missing: Vec<String>,
 }
 

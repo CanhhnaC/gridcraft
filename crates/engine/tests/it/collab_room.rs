@@ -1,6 +1,5 @@
 //! Sessions co-editing one workbook through their replicas, with the main check on: after every
-//! flush and every apply, each session's model equals a model read fresh from its document. The
-//! pictures' bytes go through a store of the test's own, as a room's media store holds them.
+//! flush and every apply, each session's model equals a model read fresh from its document.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -16,7 +15,6 @@ thread_local! {
     static MEDIA: RefCell<HashMap<String, Arc<Vec<u8>>>> = RefCell::new(HashMap::new());
 }
 
-/// Hands `link` the bytes of every picture in the test's store.
 fn fetch_media(link: &Link) {
     MEDIA.with(|m| {
         for (hash, bytes) in m.borrow().iter() {
@@ -74,7 +72,6 @@ impl Peer {
         r
     }
 
-    /// This session's update, its pictures' bytes put in the store first.
     pub fn take(&self) -> Option<Vec<u8>> {
         let media = self.link.take_media();
         MEDIA.with(|m| m.borrow_mut().extend(media));
@@ -94,8 +91,6 @@ impl Peer {
         self.link.doc().oplog_vv().get(&self.link.peer()).copied().unwrap_or(0)
     }
 
-    /// The main check, and that every selection the session keeps is one: an area on the grid
-    /// holding the active cell.
     pub fn check(&self, at: &str) {
         let v = &self.s.collab_violations;
         assert!(v.is_empty(), "{at}: the main check failed: {v:?}");
@@ -128,8 +123,6 @@ pub fn exchange(peers: &mut [Peer]) {
     }
 }
 
-/// Exchanges until no session has anything left to send, each syncing first, as a room does
-/// between edits.
 pub fn settle(peers: &mut [Peer]) {
     for _ in 0..8 {
         for p in peers.iter_mut() {

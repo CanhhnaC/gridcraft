@@ -256,11 +256,6 @@ fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
     super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
 }
 
-/// Makes rows and columns another co-editor inserted or deleted on sheet `sheet`, in order, as
-/// [`insert_lines`] and [`delete_sheet_lines`] make them here: the cells and everything placed on
-/// the sheet move, and every reference in the workbook is rewritten. New lines take no format from
-/// the line before: theirs come with them. `false` when it can't (no such sheet, an edit of
-/// another kind, or a reference rewrite the engine refuses).
 pub(crate) fn apply_line_edits(wb: &mut gridcraft_model::Workbook, sheet: usize, edits: &[Edit]) -> bool {
     let Some(name) = wb.sheet(sheet).map(|s| s.name.clone()) else { return false };
     let Some(sh) = wb.sheet_mut(sheet) else { return false };

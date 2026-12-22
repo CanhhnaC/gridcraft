@@ -84,12 +84,10 @@ pub(crate) fn parse_tile_key(key: &str) -> Option<(u32, u32)> {
     Some((r.parse().ok()?, c.parse().ok()?))
 }
 
-/// The tile for the cell whose row and column lines descend from original lines `roots`.
 pub(crate) fn tile_of(roots: (u32, u32)) -> (u32, u32) {
     (roots.0 / TILE_ROWS, roots.1 / TILE_COLS)
 }
 
-/// The roots of one axis of a sheet: records, shown marks, deleted marks ([`crate::axis`]).
 pub(crate) fn axis_roots(id: &str, rows: bool) -> [String; 3] {
     let axis = if rows { "row" } else { "col" };
     [format!("{axis}s:{id}"), format!("{axis}show:{id}"), format!("{axis}del:{id}")]

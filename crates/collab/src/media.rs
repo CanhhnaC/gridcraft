@@ -3,9 +3,7 @@
 //! a hash for ([`crate::Link::take_media`]), and asks it for the bytes of hashes it read
 //! ([`crate::Link::missing_media`], [`crate::Link::put_media`]).
 //!
-//! The document's form of a picture's `data` is [`MARK`] then the hash in hex. Until its bytes
-//! arrive, the model's picture holds that same text as its bytes: no image decodes from them, and
-//! a flush of the picture writes its hash back unchanged.
+//! The document's form of a picture's `data` is [`MARK`] then the hash in hex.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -16,18 +14,13 @@ use sha2::{Digest, Sha256};
 
 const MARK: char = '\u{1}';
 
-/// The fields whose entries are pictures with their bytes in `data`.
 pub(crate) const PICTURES: [&str; 2] = ["images", "cell_pictures"];
 
-/// The bytes a replica holds, and what it owes and lacks.
 #[derive(Default)]
 pub(crate) struct Media {
     bytes: HashMap<String, Arc<Vec<u8>>>,
-    /// Hashes of bytes this replica wrote, for its host to put in the media store.
     outbox: Vec<String>,
-    /// Hashes read whose bytes this replica lacks, with the sheets (by id) and fields naming them.
     missing: HashMap<String, BTreeSet<(String, &'static str)>>,
-    /// Sheets and fields to read again: bytes they lacked arrived.
     arrived: BTreeSet<(String, &'static str)>,
 }
 
@@ -35,13 +28,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The hash a document form or a waiting picture's bytes name.
 fn named(text: &str) -> Option<&str> {
     text.strip_prefix(MARK).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
 }
 
 impl Media {
-    /// `v`, a picture of field `field`, with its bytes as their hash, keeping the bytes.
     pub fn hashed(&mut self, field: &str, v: &Json) -> Json {
         let mut v = v.clone();
         if !PICTURES.contains(&field) {
@@ -64,8 +55,6 @@ impl Media {
         v
     }
 
-    /// `v`, a picture of field `field` of sheet `sheet` as the document has it, with its bytes;
-    /// the hash itself while they haven't arrived.
     pub fn resolved(&mut self, (sheet, field): (&str, &'static str), mut v: Json) -> Json {
         if !PICTURES.contains(&field) {
             return v;
@@ -84,7 +73,6 @@ impl Media {
         v
     }
 
-    /// Takes `bytes` as the bytes of `hash`, if they are. Returns whether they are.
     pub fn put(&mut self, hash: &str, bytes: Vec<u8>) -> bool {
         if self.bytes.contains_key(hash) {
             return true;

@@ -23,7 +23,7 @@
 //!
 //! A reference that has no ids (a 3-D span, another workbook, a sheet this workbook doesn't have or names otherwise, a
 //! trimmed or reversed range) stays in the text as written, as does every formula whose text isn't
-//! what printing it gives, or that holds the mark: those keep the phase-1 form, A1 text, and a
+//! what printing it gives, or that holds the mark: those keep their A1 text, and a
 //! structural edit rewrites them where they are.
 
 use gridcraft_core::{MAX_COLS, MAX_ROWS};
@@ -33,7 +33,6 @@ use crate::axis::{Axis, Line};
 
 const MARK: char = '\u{1}';
 
-/// A sheet as formulas see it: its room id, its name, and its lines.
 pub(crate) struct SheetLines<'a> {
     pub id: &'a str,
     pub name: &'a str,
@@ -41,7 +40,6 @@ pub(crate) struct SheetLines<'a> {
     pub cols: &'a Axis,
 }
 
-/// The workbook's sheets, for naming references by id and back.
 pub(crate) struct Book<'a> {
     pub sheets: Vec<SheetLines<'a>>,
 }
@@ -103,7 +101,6 @@ impl Dialect for Encoder<'_, '_> {
     }
 }
 
-/// A reference's A1 text with `sep` between its ends.
 fn positional(r: &Reference, sep: &str) -> String {
     let trim = [gridcraft_formula::TrimMode::Leading, gridcraft_formula::TrimMode::Trailing, gridcraft_formula::TrimMode::All]
         .into_iter()
@@ -114,8 +111,6 @@ fn positional(r: &Reference, sep: &str) -> String {
     }
 }
 
-/// The document form of formula `text` (as the model holds it, without `=`) on sheet `host`, or
-/// `None` when it keeps its A1 text.
 pub(crate) fn encode(text: &str, expr: Option<&Expr>, host: &SheetLines<'_>, book: &Book<'_>) -> Option<String> {
     let expr = expr?;
     if text.contains(MARK) {
@@ -148,14 +143,10 @@ pub(crate) fn encode(text: &str, expr: Option<&Expr>, host: &SheetLines<'_>, boo
     Some(out)
 }
 
-/// Where a line is now: visible lines before it and whether it shows; `None` for a line the
-/// document doesn't know.
 fn slot(axis: &Axis, key: &str) -> Option<(u64, bool)> {
     axis.slot(&Line::parse(key)?)
 }
 
-/// The visible span from the line `lo` to the line `hi`, as a range over them reads after lines
-/// were deleted: an end that was deleted moves in. `None` when no line of it is left.
 fn span(axis: &Axis, lo: &str, hi: &str, max: u32) -> Option<(u32, u32)> {
     let (lo_before, _) = slot(axis, lo)?;
     let (hi_before, hi_shows) = slot(axis, hi)?;
@@ -175,8 +166,6 @@ fn anchor(row: u32, col: u32, flags: &str) -> Option<Anchor> {
     Some(Anchor { row, col, row_abs: f & 1 != 0, col_abs: f & 2 != 0 })
 }
 
-/// One reference read back: `Some(None)` for one whose cells are gone (`#REF!`), `None` for text
-/// no replica writes. Sets `fragile` when it names a line that doesn't show.
 fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, fragile: &mut bool) -> Option<Option<Reference>> {
     let (sheet, body) = text.split_once('!')?;
     let (lines, sel) = if sheet.is_empty() {
@@ -226,9 +215,6 @@ fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, fragile: &mut 
     Some(Some(Reference { sheet: sel, kind }))
 }
 
-/// The A1 text of a formula's document form on sheet `host`, its references at their lines' places
-/// now, and whether the form is fragile (names a line that doesn't show). `None` for text no
-/// replica writes.
 pub(crate) fn decode(form: &str, host: &SheetLines<'_>, book: &Book<'_>) -> Option<(String, bool)> {
     let (n, rest) = form.split_once('|')?;
     let n: usize = n.parse().ok()?;
@@ -251,12 +237,10 @@ pub(crate) fn decode(form: &str, host: &SheetLines<'_>, book: &Book<'_>) -> Opti
             out.push(ch);
         }
     }
-    if refs.iter().any(Option::is_none) {
-        // A reference that became `#REF!` prints as the engine prints its tree (a spill of one
-        // drops its `#`).
-        if let Ok(e) = gridcraft_formula::parse(&out) {
-            return Some((gridcraft_formula::print(&e), fragile));
-        }
+    if refs.iter().any(Option::is_none)
+        && let Ok(e) = gridcraft_formula::parse(&out)
+    {
+        return Some((gridcraft_formula::print(&e), fragile));
     }
     Some((out, fragile))
 }

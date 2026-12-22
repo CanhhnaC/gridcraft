@@ -78,7 +78,6 @@ fn input(rng: &mut Rng) -> String {
     }
 }
 
-/// Whole rows or columns, `rows` or `cols`, near the cells the other commands use.
 fn lines(rng: &mut Rng, rows: bool) -> Json {
     let count = 1 + rng.below(3);
     if rows {
@@ -95,8 +94,6 @@ fn sheet(rng: &mut Rng, wb: &Workbook) -> Json {
     json!(rng.below(wb.sheets.len()))
 }
 
-/// A command on the active sheet's charts, pictures, shapes, tables, rules, validations, names,
-/// comments or links.
 fn objects(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
     let active = wb.active();
     let shape = active.and_then(|s| s.shapes.get(rng.below(s.shapes.len().max(1)))).map(|o| o.id);

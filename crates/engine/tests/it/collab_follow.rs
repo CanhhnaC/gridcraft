@@ -1,6 +1,3 @@
-//! What this session points at follows the rows and columns someone else inserts or deletes: its
-//! selection on every sheet, its place in the room, and a cell being edited.
-
 use gridcraft_engine::collab::{Moved, follow_cell};
 use gridcraft_engine::core::{CellRef, MAX_ROWS, RangeRef};
 use gridcraft_engine::formula::adjust::{Axis, Edit};

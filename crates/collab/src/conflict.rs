@@ -1,5 +1,5 @@
 //! What a replica tells its person when two changes made at once didn't both land as their authors
-//! meant (plan 5.3): the document kept someone else's version of a block this replica wrote, a
+//! meant: the document kept someone else's version of a block this replica wrote, a
 //! sheet's objects were written without a row or column inserted or deleted at the same time, or
 //! cells were sorted or moved while this replica typed on the sheet.
 //!
@@ -31,33 +31,22 @@ pub enum Notice {
     CellsMoved,
 }
 
-/// How many recent line edits and object writes a sheet keeps, to compare with what arrives.
 const RECENT: usize = 16;
 
-/// What a flush wrote that [`Tracker`] follows, until the flush commits.
 #[derive(Default)]
 pub(crate) struct Pending {
-    /// Blocks and fields written: (root, key).
     pub writes: Vec<(String, String)>,
-    /// Sheets whose lines this flush inserted or deleted.
     pub lines: HashSet<String>,
-    /// Sheets whose objects or settings this flush wrote.
     pub placed: HashSet<String>,
-    /// Sheets whose cells this flush wrote.
     pub typed: HashSet<String>,
 }
 
 #[derive(Default)]
 pub(crate) struct Tracker {
-    /// The document's version when this replica last flushed or applied.
     known: VersionVector,
-    /// This replica's last write of each block and field, until another replica's replaces it.
     mine: HashMap<(String, String), ID>,
-    /// Recent line edits by sheet, this replica's and others'.
     lines: HashMap<String, VecDeque<ID>>,
-    /// Recent writes of objects and settings by sheet, this replica's and others'.
     placed: HashMap<String, VecDeque<ID>>,
-    /// This replica's last cell write by sheet.
     typed: HashMap<String, ID>,
 }
 
@@ -78,7 +67,6 @@ struct Arrived {
     roots: Vec<String>,
 }
 
-/// Whether the change holding `a` was made on a version that holds `b`.
 fn saw(doc: &LoroDoc, a: ID, b: ID) -> bool {
     if a.peer == b.peer {
         return b.counter <= a.counter;
@@ -91,7 +79,6 @@ fn at_once(doc: &LoroDoc, a: ID, b: ID) -> bool {
     !saw(doc, a, b) && !saw(doc, b, a)
 }
 
-/// The kind of block a root keeps, for what to tell when another version of one is kept.
 fn replaced(root: &str) -> Option<Notice> {
     match schema::parse_root(root)? {
         Root::Objects(_) | Root::Attached(_) => Some(Notice::ObjectReplaced),
@@ -102,12 +89,10 @@ fn replaced(root: &str) -> Option<Notice> {
 }
 
 impl Tracker {
-    /// Starts following the document as it is now.
     pub fn reset(&mut self, doc: &LoroDoc) {
         *self = Tracker { known: doc.oplog_vv(), ..Tracker::default() };
     }
 
-    /// Takes in what a flush just committed.
     pub fn committed(&mut self, doc: &LoroDoc, pending: Pending) {
         let peer = doc.peer_id();
         let vv = doc.oplog_vv();
@@ -131,7 +116,6 @@ impl Tracker {
         }
     }
 
-    /// The changes other replicas made since this replica last flushed or applied.
     fn arrived(&mut self, doc: &LoroDoc) -> Vec<Arrived> {
         let now = doc.oplog_vv();
         let me = doc.peer_id();
@@ -162,9 +146,6 @@ impl Tracker {
         out
     }
 
-    /// What to tell after an apply of `changed`, the (root, key) pairs imports changed: blocks
-    /// this replica wrote that another replica replaced without having seen its write, objects
-    /// and lines written at once on a sheet, cells moved where this replica typed.
     pub fn notices(&mut self, doc: &LoroDoc, changed: &[(String, String)]) -> BTreeSet<Notice> {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();

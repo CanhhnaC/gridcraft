@@ -1,8 +1,3 @@
-//! Objects, sheet settings, names and styles while co-editing: each object, comment and name is a
-//! block of its own, so changes to different ones made at once all land; the same one changed at
-//! once keeps one version, and the person whose version lost is told, no one else. The main check
-//! runs after every flush and apply.
-
 use gridcraft_engine::UiRequest;
 use gridcraft_engine::collab::{CELLS_MOVED, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
 use gridcraft_engine::core::CellRef;
@@ -28,7 +23,6 @@ fn same(peers: &[Peer]) {
     }
 }
 
-/// The messages a session was shown since the last call.
 fn told(p: &mut Peer) -> Vec<String> {
     p.s.take_ui_requests()
         .into_iter()

@@ -30,7 +30,6 @@ struct Wire {
     v: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     f: Option<String>,
-    /// The formula with its references by id, in place of `f`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     i: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,7 +50,6 @@ pub(crate) struct Decoded {
     pub py: Option<PyCode>,
 }
 
-/// `ids` gives a formula's document form with its references by id, or `None` to keep its text.
 pub(crate) fn encode(cell: &Cell, style: Option<&str>, ids: impl FnOnce(&Formula) -> Option<String>) -> String {
     let key = style.unwrap_or("");
     let line = |kind: char, payload: &str| format!("{kind}{key}:{payload}");
@@ -90,8 +88,7 @@ fn formula(text: String, array: Option<RangeRef>, dynamic: bool) -> Formula {
     Formula { text, expr, array, dynamic }
 }
 
-/// `None` for anything this schema doesn't write: a damaged or hostile value is dropped. `text`
-/// gives the A1 text of a formula's form by id.
+/// `None` for anything this schema doesn't write: a damaged or hostile value is dropped.
 pub(crate) fn decode(text: &str, mut a1: impl FnMut(&str) -> Option<String>) -> Option<Decoded> {
     if text.starts_with('{') {
         let wire: Wire = serde_json::from_str(text).ok()?;

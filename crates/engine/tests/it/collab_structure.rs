@@ -1,7 +1,3 @@
-//! Rows and columns inserted and deleted while co-editing: what each pair of concurrent edits gives
-//! (the rules `gridcraft_collab`'s line order states), and the engine's own edit of another
-//! replica's lines reading as the document does. The main check runs after every flush and apply.
-
 use gridcraft_engine::collab::View;
 use gridcraft_engine::core::{CellRef, RangeRef, Value};
 use serde_json::{Value as Json, json};
@@ -34,7 +30,6 @@ fn text(t: &str) -> Value {
     Value::Text(t.into())
 }
 
-/// Every session holds the same workbook.
 fn same(peers: &[Peer]) {
     let first = View::of(peers[0].wb());
     for (i, p) in peers.iter().enumerate().skip(1) {
@@ -119,8 +114,6 @@ fn the_engines_edit_reads_as_the_document_does() {
     }
 }
 
-/// A range end deleted while someone typed the formula stays named in the document by a line that
-/// no longer shows. A row inserted next to it later must read as the engine's edit gives.
 fn insert_next_to_a_deleted_end(first: bool, inserter: usize) {
     let mut p = room(3);
     p[0].run("range.setValues", column(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).unwrap();

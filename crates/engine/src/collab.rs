@@ -7,7 +7,7 @@
 //!
 //! Rows and columns inserted or deleted travel as what they are: each command logs the line edits
 //! it made ([`DocState::line_edits`]) and the flush writes them, and another replica's arrive as
-//! edits the engine makes itself ([`crate::cmd::sheet::apply_line_edits`]). This session's
+//! edits the engine makes itself (`cmd::sheet::apply_line_edits`). This session's
 //! selections follow them ([`Selection::follow`]); while a cell is being edited they are also kept
 //! for the host to move its draft with ([`Session::collab_take_moved`]).
 //!
@@ -43,7 +43,6 @@ pub const RANGES_MAY_BE_OFF: &str = "Rows or columns were inserted or deleted wh
 pub const CELLS_MOVED: &str =
     "Someone sorted or moved cells on a sheet you were editing at the same time. Check that your edits are where you expect them.";
 
-/// The message for what an apply found.
 pub fn notice_text(n: Notice) -> &'static str {
     match n {
         Notice::ObjectReplaced => OBJECT_REPLACED,
@@ -61,8 +60,9 @@ pub fn notice_text(n: Notice) -> &'static str {
 pub struct Moved {
     /// The workbook (`DocState::uid`).
     pub doc: u64,
-    /// The sheet's identity (`model::SheetUid`) and its index once the edits are made.
+    /// The sheet's identity (`model::SheetUid`).
     pub sheet: u64,
+    /// Its index once the edits are made.
     pub index: usize,
     pub edits: Vec<Edit>,
 }
@@ -278,7 +278,7 @@ impl Session {
     }
 
     /// Makes `wb`, the model with a remote change applied, the document's: no undo step, and the
-    /// selections follow their sheets and the rows and columns `moved` inserted and deleted.
+    /// selections follow their sheets.
     fn take_applied(&mut self, di: usize, before: &Arc<Workbook>, wb: Arc<Workbook>, moved: &[(usize, Vec<Edit>)]) {
         let active_doc = self.active == di;
         let d = &mut self.docs[di];
@@ -320,8 +320,6 @@ impl Session {
         }
     }
 
-    /// Whether Undo (`redo`: Redo) has a step to take on the active document while it is
-    /// co-edited: `None` when it isn't, or co-editing stopped, and the engine's history serves.
     pub(crate) fn collab_can_undo(&self, redo: bool) -> Option<std::result::Result<(), String>> {
         let d = self.active()?;
         let c = self.coedit(d.uid).filter(|c| c.stopped.is_none() && d.collab != Mode::Off)?;
@@ -332,8 +330,6 @@ impl Session {
         })
     }
 
-    /// Undoes (`redo`: redoes) up to `steps` of this session's own steps on the active co-edited
-    /// document; `None` when the engine's history serves ([`Session::collab_can_undo`]).
     pub(crate) fn collab_undo(&mut self, redo: bool, steps: u32) -> Option<Result<serde_json::Value>> {
         let di = self.active;
         let ci = self.collab.iter().position(|c| self.docs.get(di).is_some_and(|d| c.doc == d.uid) && c.stopped.is_none())?;
@@ -433,8 +429,6 @@ pub(crate) fn refusal(s: &Session, spec: &crate::CommandSpec) -> Option<&'static
     (d.collab == Mode::Read && spec.undoable).then_some(READ_ONLY)
 }
 
-/// Logs the rows and columns a command inserted or deleted (`edits`, by sheet name, as the command
-/// made them; `after`, the workbook it made) for the next flush of a co-edited document.
 pub(crate) fn log_line_edits(d: &mut DocState, after: &Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) {
     use gridcraft_formula::adjust::Edit;
     if d.collab != Mode::Edit {

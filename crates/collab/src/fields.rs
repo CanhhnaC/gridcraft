@@ -55,17 +55,13 @@ pub(crate) const SHEET_REST: &[&str] = &[
     "print",
 ];
 
-/// Rest fields of a sheet kept one list entry each ([`crate::blocks`]).
 pub(crate) const SHEET_LISTS: &[&str] =
     &["cond_formats", "validations", "tables", "charts", "images", "shapes", "sparklines", "slicers", "controls", "pivots", "edit_ranges"];
 
-/// Rest fields of a sheet kept one entry per cell, under the cell's lines ([`crate::blocks`]).
 pub(crate) const SHEET_ATTACHED: &[&str] = &["cell_pictures", "comments", "hyperlinks"];
 
-/// The workbook's rest field kept one defined name each ([`crate::blocks`]).
 pub(crate) const NAMES_FIELD: &str = "names";
 
-/// Whether a sheet's rest field is kept whole, as one JSON text in the sheet's map.
 pub(crate) fn kept_whole(key: &str) -> bool {
     !SHEET_LISTS.contains(&key) && !SHEET_ATTACHED.contains(&key)
 }
@@ -284,7 +280,6 @@ pub(crate) fn sheet_json(sheet: &Sheet) -> Fields {
     sheet_fields(sheet)
 }
 
-/// A row's or column's format as the document keeps it: its style by key, as cells name theirs.
 pub(crate) fn line_json(info: &LineInfo, table: &StyleTable, styles: &mut Styles) -> String {
     let mut json = serde_json::to_value(info).unwrap_or_default();
     if let Some(slot) = json.get_mut("style") {
@@ -296,8 +291,6 @@ pub(crate) fn line_json(info: &LineInfo, table: &StyleTable, styles: &mut Styles
     json.to_string()
 }
 
-/// A row's or column's format read back, its style interned into `table`; `None` for text that
-/// isn't one.
 pub(crate) fn line_from(text: &str, table: &mut StyleTable, style: impl FnOnce(&str) -> Option<gridcraft_model::Style>) -> Option<LineInfo> {
     let mut json: Json = serde_json::from_str(text).ok()?;
     if let Some(slot) = json.get_mut("style") {

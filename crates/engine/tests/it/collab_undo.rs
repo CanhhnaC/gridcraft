@@ -1,6 +1,3 @@
-//! Undo and Redo while co-editing: each session takes back its own steps, and what the others did
-//! stays. The main check runs after every undo and redo as after every apply.
-
 use gridcraft_engine::collab::{READ_ONLY, View};
 use gridcraft_engine::core::{CellRef, Value};
 use serde_json::json;
@@ -112,8 +109,6 @@ fn undoing_inserted_rows_moves_back_what_others_typed_below() {
     assert_eq!(p[1].value(0, "A6"), text("below"));
 }
 
-/// What another session typed into rows that an undo takes away goes with them, as it would had
-/// those rows been deleted; a redo brings the rows back with it.
 #[test]
 fn undoing_inserted_rows_takes_what_others_typed_in_them() {
     let mut p = room(2);

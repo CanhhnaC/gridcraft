@@ -3,7 +3,6 @@ use super::{SheetApp, clean_error, editor, formula_bar, formula_locale, json, no
 /// Why a draft whose sheet was deleted while it was open is dropped.
 pub(crate) const DRAFT_SHEET_GONE: &str = "The sheet of the cell being edited was deleted, so the entry was discarded.";
 
-/// Why a draft whose row or column another co-editor deleted while it was open is dropped.
 pub(crate) const DRAFT_CELL_GONE: &str = "Someone else deleted the row or column of the cell being edited, so the entry was discarded.";
 
 /// Why a draft of Python code that sheet protection hid while it was open is dropped.

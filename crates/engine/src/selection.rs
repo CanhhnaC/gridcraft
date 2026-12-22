@@ -165,7 +165,6 @@ impl Selection {
     }
 }
 
-/// A row or column insert or delete as its axis, first line, count and whether it inserts.
 fn line_edit(e: &Edit) -> Option<(Axis, u32, u32, bool)> {
     match *e {
         Edit::Insert { axis, at, count } => Some((axis, at, count, true)),
@@ -181,8 +180,6 @@ fn line(c: &mut CellRef, axis: Axis) -> &mut u32 {
     }
 }
 
-/// Where line `i` goes when `count` lines are inserted (`insert`) or deleted at `at`: `None`
-/// when they delete it or push it past `last`.
 fn follow_line(i: u32, (at, count, insert): (u32, u32, bool), last: u32) -> Option<u32> {
     match (insert, i >= at) {
         (_, false) => Some(i),
