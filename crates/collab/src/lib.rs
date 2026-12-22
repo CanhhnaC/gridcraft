@@ -17,10 +17,11 @@ mod presence;
 mod replica;
 pub mod schema;
 mod styles;
+mod undo;
 mod view;
 
 pub use conflict::Notice;
 pub use presence::Presence;
-pub use replica::{Applied, Error, LOCAL_ORIGIN, Link, PLAIN_ORIGIN, RECORD_ORIGIN, REPAIR_ORIGIN, Replica};
+pub use replica::{Applied, Error, HEAL_ORIGIN, LOCAL_ORIGIN, Link, PLAIN_ORIGIN, RECORD_ORIGIN, REPAIR_ORIGIN, Replica, UNDO_ORIGIN};
 pub use schema::SCHEMA;
 pub use view::View;

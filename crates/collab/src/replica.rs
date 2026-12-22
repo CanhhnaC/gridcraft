@@ -12,7 +12,7 @@ use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
 use gridcraft_model::preserved::Preserved;
 use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
 use loro::event::{Diff, DiffEvent};
-use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, UndoItemMeta, UndoManager, ValueOrContainer};
+use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer};
 use serde_json::Value as Json;
 
 use crate::axis::{self, Axis, Line};
@@ -24,6 +24,7 @@ use crate::formula::{self, Book, SheetLines};
 use crate::media::Media;
 use crate::schema::{self, LEFT_OUT_KEY, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
+use crate::undo::{self, Journal, ListOp, Step, Write};
 
 /// The origin of the commit a flush makes for an undo step the engine recorded: one per step.
 pub const LOCAL_ORIGIN: &str = "local";
@@ -40,6 +41,10 @@ pub const RECORD_ORIGIN: &str = "record";
 /// The origin of the commits that write back the ids and table names an apply gave entries two
 /// replicas added at once with the same: an undo leaves them alone, as no one made them.
 pub const REPAIR_ORIGIN: &str = "repair";
+
+pub const UNDO_ORIGIN: &str = "undo";
+
+pub const HEAL_ORIGIN: &str = "heal";
 
 /// Past this many changed cells in pending imports (a room's first load), an apply reads every
 /// sheet again instead of the cells one by one.
@@ -192,6 +197,7 @@ struct Inbox {
     entries: BTreeMap<String, BTreeSet<&'static str>>,
     names: bool,
     changed: Vec<(String, String)>,
+    ledger: Vec<String>,
     local: bool,
 }
 
@@ -206,6 +212,7 @@ impl Inbox {
             && self.formats.is_empty()
             && self.cells.is_empty()
             && self.entries.is_empty()
+            && self.ledger.is_empty()
             && !self.names
     }
 
@@ -232,6 +239,7 @@ impl Inbox {
                     self.workbook.extend(keys);
                 }
                 Root::Styles | Root::Tiles(_) => {}
+                Root::Undone => self.ledger.extend(keys()),
                 Root::Names => {
                     tracked(self, &keys());
                     self.names = true;
@@ -391,6 +399,14 @@ fn backward(at: CellRef, edits: &[Edit]) -> Option<CellRef> {
     Some(at)
 }
 
+struct CanMemo {
+    version: loro::VersionVector,
+    undo_len: usize,
+    redo_len: usize,
+    undo: bool,
+    redo: bool,
+}
+
 /// A workbook's replica in a room.
 pub struct Replica {
     link: Link,
@@ -407,8 +423,11 @@ pub struct Replica {
     next_entry: u64,
     restate: Vec<Restate>,
     new_tiles: Vec<(String, String)>,
-    undo: UndoManager,
-    step: Arc<Mutex<LoroValue>>,
+    journal: Journal,
+    undo_stack: Vec<Step>,
+    redo_stack: Vec<Step>,
+    can: std::cell::RefCell<Option<CanMemo>>,
+    mend: bool,
     tracker: Tracker,
     pending: Pending,
     inbox: Arc<Mutex<Inbox>>,
@@ -424,10 +443,12 @@ struct Restate {
 
 impl Replica {
     fn new(link: Link, synced: Arc<Workbook>) -> Replica {
-        let step = Arc::new(Mutex::new(LoroValue::Null));
         Replica {
-            undo: undo_manager(&link.doc, &step),
-            step,
+            journal: Journal::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            can: std::cell::RefCell::new(None),
+            mend: true,
             new_tiles: Vec::new(),
             link,
             synced,
@@ -472,7 +493,6 @@ impl Replica {
         }
         let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
         r.write(&blank, &wb, (&[], &[]), None, true)?;
-        r.undo.clear();
         r.tracker.reset(&r.link.doc);
         r.listen();
         Ok((r, left_out))
@@ -540,14 +560,40 @@ impl Replica {
         Ok(true)
     }
 
-    /// Whether an undo step of this replica's is left: one with no effect left (other replicas
-    /// changed all it did) may be among them.
+    /// Whether undo would change anything now: some step of this replica's whose entries still
+    /// hold what it wrote.
     pub fn can_undo(&self) -> bool {
-        self.undo.can_undo()
+        self.can(false)
     }
 
     pub fn can_redo(&self) -> bool {
-        self.undo.can_redo()
+        self.can(true)
+    }
+
+    fn can(&self, redo: bool) -> bool {
+        let (vv, undo_len, redo_len) = (self.link.doc.oplog_vv(), self.undo_stack.len(), self.redo_stack.len());
+        let mut memo = self.can.borrow_mut();
+        if let Some(m) = &*memo
+            && m.version == vv
+            && (m.undo_len, m.redo_len) == (undo_len, redo_len)
+        {
+            return if redo { m.redo } else { m.undo };
+        }
+        let (a, b) = (self.first_effective(false).is_some(), self.first_effective(true).is_some());
+        *memo = Some(CanMemo { version: vv, undo_len, redo_len, undo: a, redo: b });
+        if redo { b } else { a }
+    }
+
+    fn first_effective(&self, redo: bool) -> Option<usize> {
+        let doc = &self.link.doc;
+        let normal = read_normal(doc);
+        let mut styles = Styles::default();
+        let mut cx = undo::Ctx::new(doc, &mut styles, &normal);
+        let stack = if redo { &self.redo_stack } else { &self.undo_stack };
+        let list = doc.get_movable_list(schema::SHEETS);
+        stack.iter().rposition(|step| {
+            undo::plan(&mut cx, step, "probe", true).effective || lists_apply(&list, &step.lists, true).is_ok_and(|(_, effective)| effective)
+        })
     }
 
     /// Undoes this replica's last step that still has an effect (`redo`: redoes the last one
@@ -562,15 +608,9 @@ impl Replica {
         finish: impl FnOnce(&mut Workbook, &Applied),
     ) -> Result<Option<(Arc<Workbook>, String)>, Error> {
         lock(&self.inbox).local = true;
-        let did = if redo { self.undo.redo() } else { self.undo.undo() };
+        let done = self.undo_steps(redo);
         let inbox = std::mem::take(&mut *lock(&self.inbox));
-        if !loro(did)? {
-            return Ok(None);
-        }
-        let label = match &*lock(&self.step) {
-            LoroValue::String(s) => s.to_string(),
-            _ => String::new(),
-        };
+        let Some(label) = done? else { return Ok(None) };
         let mut wb = (**model).clone();
         let applied = if inbox.reload { self.reload(&mut wb) } else { self.apply_changes(&mut wb, &inbox, structural) };
         let doc = self.link.doc.clone();
@@ -582,6 +622,46 @@ impl Replica {
         finish(&mut wb, &applied);
         self.synced = Arc::new(wb);
         Ok(Some((self.synced.clone(), label)))
+    }
+
+    fn undo_steps(&mut self, redo: bool) -> Result<Option<String>, Error> {
+        let Some(at) = self.first_effective(redo) else { return Ok(None) };
+        let doc = self.link.doc.clone();
+        let normal = read_normal(&doc);
+        let peer = self.link.peer();
+        let list = doc.get_movable_list(schema::SHEETS);
+        let mut label = None;
+        let mut made: Vec<Step> = Vec::new();
+        let mut entries: Vec<Write> = Vec::new();
+        let mut plans = Vec::new();
+        while (if redo { self.redo_stack.len() } else { self.undo_stack.len() }) > at {
+            let step = if redo { self.redo_stack.pop() } else { self.undo_stack.pop() }.expect("a step above the effective one");
+            let id = self.journal.fresh(peer);
+            let mut cx = undo::Ctx::new(&doc, &mut self.styles, &normal);
+            let mut plan = undo::plan(&mut cx, &step, &id, false);
+            let last = (if redo { self.redo_stack.len() } else { self.undo_stack.len() }) == at;
+            plan.inverse.lists = lists_apply(&list, &step.lists, !last)?.0;
+            if last {
+                label = Some(step.label.clone());
+                entries.append(&mut plan.writes);
+            } else {
+                plan.writes.clear();
+            }
+            plans.push(plan);
+        }
+        self.write_records(&doc)?;
+        for plan in &plans {
+            loro(undo::put_ledger(&doc, plan))?;
+        }
+        loro(undo::write_entries(&doc, &entries))?;
+        doc.set_next_commit_origin(UNDO_ORIGIN);
+        doc.commit();
+        for plan in plans {
+            made.push(plan.inverse);
+        }
+        let other = if redo { &mut self.undo_stack } else { &mut self.redo_stack };
+        other.extend(made);
+        Ok(label)
     }
 
     fn write_back(&mut self) -> Result<(), Error> {
@@ -598,7 +678,7 @@ impl Replica {
             };
             let json = fields::sheet_json(&synced.sheets[si]);
             let Some(v) = json.get(r.field).and_then(|l| l.get(at)) else { continue };
-            let mut w = Blocks::new(&doc, &self.link.media, schema::objects_root(&r.sheet), &mut written);
+            let mut w = Blocks::new(&doc, &self.link.media, schema::objects_root(&r.sheet), &mut written, None);
             loro(blocks::restate(&mut w, r.field, &r.key, (entry.z, v), &r.was))?;
         }
         if !written.is_empty() {
@@ -646,6 +726,7 @@ impl Replica {
         structural: impl FnMut(&mut Workbook, usize, &[Edit]) -> bool,
         finish: impl FnOnce(&mut Workbook, &Applied),
     ) -> Result<Option<Arc<Workbook>>, Error> {
+        self.heal_imports()?;
         let mut inbox = std::mem::take(&mut *lock(&self.inbox));
         for (sheet, field) in lock(&self.link.media).take_arrived() {
             inbox.entries.entry(sheet).or_default().insert(field);
@@ -672,6 +753,61 @@ impl Replica {
         finish(&mut wb, &applied);
         self.synced = Arc::new(wb);
         Ok(Some(self.synced.clone()))
+    }
+
+    /// Whether this replica may write to the document without being asked: an apply puts back
+    /// entries that hold a write its author undid. Off for a session that only reads.
+    pub fn set_mend(&mut self, on: bool) {
+        self.mend = on;
+    }
+
+    fn heal_imports(&mut self) -> Result<(), Error> {
+        let doc = self.link.doc.clone();
+        if !self.mend || doc.get_map(undo::LEDGER).is_empty() {
+            return Ok(());
+        }
+        let mut found: BTreeSet<(String, String)> = BTreeSet::new();
+        {
+            let inbox = lock(&self.inbox);
+            if inbox.reload {
+                return Ok(());
+            }
+            found.extend(inbox.changed.iter().cloned());
+            for ((id, tile), keys) in &inbox.cells {
+                let root = schema::cells_root(id, *tile);
+                found.extend(keys.iter().map(|k| (root.clone(), k.clone())));
+            }
+            for ((id, rows), keys) in &inbox.formats {
+                let root = schema::format_root(id, *rows);
+                found.extend(keys.iter().map(|k| (root.clone(), k.clone())));
+            }
+            for k in &inbox.ledger {
+                if let Some((_, root, key)) = undo::parse_entry(k) {
+                    found.insert((root.to_string(), key.to_string()));
+                }
+            }
+        }
+        let normal = read_normal(&doc);
+        let mut cx = undo::Ctx::new(&doc, &mut self.styles, &normal);
+        let writes: Vec<Write> =
+            found.into_iter().filter_map(|(root, key)| Some(Write { raw: undo::heal(&mut cx, &root, &key)?, root, key })).collect();
+        if writes.is_empty() {
+            return Ok(());
+        }
+        self.write_records(&doc)?;
+        lock(&self.inbox).local = true;
+        let done = loro(undo::write_entries(&doc, &writes));
+        doc.set_next_commit_origin(HEAL_ORIGIN);
+        doc.commit();
+        lock(&self.inbox).local = false;
+        done?;
+        let written = writes
+            .into_iter()
+            .filter(|w| !matches!(schema::parse_root(&w.root), Some(Root::Cells(..) | Root::Format(..))))
+            .map(|w| (w.root, w.key))
+            .collect();
+        self.tracker.committed(&doc, Pending { writes: written, ..Pending::default() });
+        Ok(())
     }
 
     /// A model read fresh from the document, sharing nothing with this replica's: what the main
@@ -1074,7 +1210,10 @@ impl Replica {
             self.pending.lines.insert(id.clone());
             let maps = axis::Maps::of(doc, &id, rows);
             let map = if shown { &maps.shown } else { &maps.deleted };
-            loro(map.insert(&line.key(), true))?;
+            let key = line.key();
+            let was = map.get(&key).map(|_| "1".to_string());
+            loro(map.insert(&key, true))?;
+            self.journal.record(&schema::axis_roots(&id, rows)[if shown { 1 } else { 2 }], &key, was, Some("1".into()));
         }
         Ok(by_sheet)
     }
@@ -1090,10 +1229,18 @@ impl Replica {
         full: bool,
     ) -> Result<bool, Error> {
         let doc = self.link.doc.clone();
+        self.journal.finish();
+        if let Some(label) = step {
+            self.journal.begin(self.link.peer(), label);
+        }
         let edits = self.write_lines(&doc, new, edits)?;
         let normal = new.styles.get(StyleId::DEFAULT);
         if full || normal != old.styles.get(StyleId::DEFAULT) {
-            loro(doc.get_map(schema::META).insert(NORMAL_KEY, styles::json(normal)))?;
+            let meta = doc.get_map(schema::META);
+            let was = undo::raw_string(&meta, NORMAL_KEY);
+            let raw = self.journal.stamp(Some(styles::json(normal)), was.as_deref());
+            loro(meta.insert(NORMAL_KEY, raw.clone().unwrap_or_default()))?;
+            self.journal.record(schema::META, NORMAL_KEY, was, raw);
         }
         let names = self.write_sheets(&doc, old, new, &edits)?;
         let keys = if full { WORKBOOK_REST.to_vec() } else { fields::workbook_changes(old, new) };
@@ -1106,9 +1253,15 @@ impl Replica {
             doc.set_next_commit_message(&format!("{}{}", schema::MOVES_MESSAGE, moved.join(",")));
         }
         doc.set_next_commit_origin(if step.is_some() { LOCAL_ORIGIN } else { PLAIN_ORIGIN });
-        *lock(&self.step) = LoroValue::from(step.unwrap_or_default());
         doc.commit();
         self.write_records(&doc)?;
+        if let Some(done) = self.journal.finish() {
+            self.redo_stack.clear();
+            self.undo_stack.push(done);
+            if self.undo_stack.len() > undo::MAX_STEPS {
+                self.undo_stack.remove(0);
+            }
+        }
         self.tracker.committed(&doc, std::mem::take(&mut self.pending));
         Ok(names)
     }
@@ -1139,11 +1292,11 @@ impl Replica {
     fn write_workbook(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, keys: &[&str]) -> Result<(), Error> {
         let json = fields::workbook_json(new);
         let whole: Vec<&str> = keys.iter().copied().filter(|k| *k != NAMES_FIELD).collect();
-        put(&mut Blocks::new(doc, &self.link.media, schema::WORKBOOK.to_string(), &mut self.pending.writes), &whole, &json)?;
+        put(&mut Blocks::new(doc, &self.link.media, schema::WORKBOOK.to_string(), &mut self.pending.writes, Some(&mut self.journal)), &whole, &json)?;
         if keys.contains(&NAMES_FIELD) {
             let old_json = fields::workbook_json(old);
             let ids: Vec<String> = new.sheets.iter().map(|s| self.ids.get(&s.uid.get()).cloned().unwrap_or_default()).collect();
-            let mut w = Blocks::new(doc, &self.link.media, schema::NAMES.to_string(), &mut self.pending.writes);
+            let mut w = Blocks::new(doc, &self.link.media, schema::NAMES.to_string(), &mut self.pending.writes, Some(&mut self.journal));
             self.name_keys = loro(blocks::write_names(&mut w, (old_json.get(NAMES_FIELD), &self.name_keys), json.get(NAMES_FIELD), &ids))?;
         }
         Ok(())
@@ -1161,6 +1314,8 @@ impl Replica {
                 && let Some(at) = current.iter().position(|x| x == id)
             {
                 loro(list.delete(at, 1))?;
+                let after = at.checked_sub(1).map(|p| current[p].clone());
+                self.journal.list(ListOp::Delete { id: id.clone(), after });
                 current.remove(at);
                 names = true;
             }
@@ -1186,12 +1341,15 @@ impl Replica {
             match current.iter().position(|x| *x == id) {
                 None if fresh.contains(&sheet.uid.get()) => {
                     loro(list.insert(target, id.as_str()))?;
+                    self.journal.list(ListOp::Insert { id: id.clone() });
                     current.insert(target, id.clone());
                     names = true;
                 }
                 Some(at) if !stayed.contains(&sheet.uid.get()) && at != target => {
                     let to = if at < target { target - 1 } else { target };
                     loro(list.mov(at, to))?;
+                    let was_after = at.checked_sub(1).map(|p| current[p].clone());
+                    self.journal.list(ListOp::Move { id: id.clone(), after: was_after });
                     let moved = current.remove(at);
                     current.insert(to, moved);
                     names = true;
@@ -1219,8 +1377,12 @@ impl Replica {
                 continue;
             }
             let meta = doc.get_map(&*schema::sheet_root(id));
+            self.journal.mute(fresh.contains(&sheet.uid.get()));
             if before.is_none_or(|o| o.name != sheet.name) {
-                loro(meta.insert(NAME_KEY, sheet.name.as_str()))?;
+                let was = undo::raw_string(&meta, NAME_KEY);
+                let raw = self.journal.stamp(Some(sheet.name.to_string()), None);
+                loro(meta.insert(NAME_KEY, raw.clone().unwrap_or_default()))?;
+                self.journal.record(&schema::sheet_root(id), NAME_KEY, was, raw);
                 names = true;
             }
             let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
@@ -1233,9 +1395,13 @@ impl Replica {
                 let written = self.pending.writes.len();
                 let (json, old_json) = (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default());
                 let whole: Vec<&str> = keys.iter().copied().filter(|k| fields::kept_whole(k)).collect();
-                put(&mut Blocks::new(doc, &self.link.media, schema::sheet_root(id), &mut self.pending.writes), &whole, &json)?;
+                put(
+                    &mut Blocks::new(doc, &self.link.media, schema::sheet_root(id), &mut self.pending.writes, Some(&mut self.journal)),
+                    &whole,
+                    &json,
+                )?;
                 let known = self.keys.entry(id.clone()).or_default();
-                let mut w = Blocks::new(doc, &self.link.media, schema::objects_root(id), &mut self.pending.writes);
+                let mut w = Blocks::new(doc, &self.link.media, schema::objects_root(id), &mut self.pending.writes, Some(&mut self.journal));
                 let (peer, next) = (self.link.peer(), &mut self.next_entry);
                 let mut mint = || {
                     *next += 1;
@@ -1246,7 +1412,7 @@ impl Replica {
                     let now = loro(blocks::write_list(&mut w, field, (old_json.get(field), was), json.get(field), &mut mint))?;
                     known.insert(field, now);
                 }
-                let mut w = Blocks::new(doc, &self.link.media, schema::attached_root(id), &mut self.pending.writes);
+                let mut w = Blocks::new(doc, &self.link.media, schema::attached_root(id), &mut self.pending.writes, Some(&mut self.journal));
                 for field in SHEET_ATTACHED.iter().copied().filter(|f| keys.contains(f)) {
                     loro(blocks::write_attached(&mut w, field, host, (old_json.get(field), json.get(field)), |at| forward(at, sheet_edits)))?;
                 }
@@ -1259,20 +1425,21 @@ impl Replica {
             for rows in [true, false] {
                 let (a, b) = if rows { (&o.rows, &sheet.rows) } else { (&o.cols, &sheet.cols) };
                 if a != b || !flush.edits.is_empty() {
-                    flush.formats(rows, a, b, &mut self.styles)?;
+                    flush.formats(rows, a, b, &mut self.styles, &mut self.journal)?;
                 }
             }
-            let (typed, tiles) = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default())?;
+            let (typed, tiles) = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default(), &mut self.journal)?;
             if typed {
                 self.pending.typed.insert(id.clone());
             }
             self.new_tiles.extend(tiles.into_iter().map(|t| (id.clone(), t)));
         }
+        self.journal.mute(false);
         if !edits.is_empty() {
             for sheet in &new.sheets {
                 let Some(host) = self.ids.get(&sheet.uid.get()).and_then(|id| book.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
                 if let Some(fragile) = self.fragile.get_mut(host.id).filter(|f| !f.is_empty()) {
-                    let tiles = settle(doc, (host, &book), sheet, &new.styles, &mut self.styles, fragile)?;
+                    let tiles = settle(doc, (host, &book), sheet, &new.styles, &mut self.styles, fragile, &mut self.journal)?;
                     self.new_tiles.extend(tiles.into_iter().map(|t| (host.id.to_string(), t)));
                 }
             }
@@ -1288,6 +1455,7 @@ fn settle(
     table: &StyleTable,
     styles: &mut Styles,
     fragile: &mut HashSet<(Line, Line)>,
+    journal: &mut Journal,
 ) -> Result<Vec<String>, Error> {
     let styles_map = doc.get_map(schema::STYLES);
     let mut scratch = table.clone();
@@ -1307,7 +1475,7 @@ fn settle(
         }
         is
     });
-    let mut w = Writer::new(doc, host.id, fragile);
+    let mut w = Writer::new(doc, host.id, fragile, journal);
     for at in write {
         w.put(host, at, sheet.cells.get(at).map(|c| cell_text(styles, table, c, host.id, book)))?;
     }
@@ -1323,9 +1491,16 @@ struct Flush<'a> {
 }
 
 impl Flush<'_> {
-    fn cells(&self, old: &Sheet, new: &Sheet, styles: &mut Styles, fragile: &mut HashSet<(Line, Line)>) -> Result<(bool, Vec<String>), Error> {
+    fn cells(
+        &self,
+        old: &Sheet,
+        new: &Sheet,
+        styles: &mut Styles,
+        fragile: &mut HashSet<(Line, Line)>,
+        journal: &mut Journal,
+    ) -> Result<(bool, Vec<String>), Error> {
         let id = self.host.id;
-        let mut w = Writer::new(self.doc, id, fragile);
+        let mut w = Writer::new(self.doc, id, fragile, journal);
         let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
         if self.edits.is_empty() {
             for at in new.cells.diff(&old.cells) {
@@ -1349,17 +1524,29 @@ impl Flush<'_> {
         Ok((w.wrote, w.new_tiles))
     }
 
-    fn formats(&self, rows: bool, old: &BTreeMap<u32, LineInfo>, new: &BTreeMap<u32, LineInfo>, styles: &mut Styles) -> Result<(), Error> {
+    fn formats(
+        &self,
+        rows: bool,
+        old: &BTreeMap<u32, LineInfo>,
+        new: &BTreeMap<u32, LineInfo>,
+        styles: &mut Styles,
+        journal: &mut Journal,
+    ) -> Result<(), Error> {
         let axis = if rows { self.host.rows } else { self.host.cols };
-        let map = self.doc.get_map(&*schema::format_root(self.host.id, rows));
-        let put = |key: String, text: Option<String>| -> Result<(), Error> {
-            if map_string(&map, &key) == text {
+        let root = schema::format_root(self.host.id, rows);
+        let map = self.doc.get_map(&*root);
+        let mut put = |key: String, text: Option<String>| -> Result<(), Error> {
+            let was = undo::raw_string(&map, &key);
+            if undo::same(was.as_deref(), text.as_deref()) {
                 return Ok(());
             }
-            match text {
-                Some(text) => loro(map.insert(&key, text)),
+            let raw = journal.stamp(text, was.as_deref());
+            let done = match &raw {
+                Some(text) => loro(map.insert(&key, text.as_str())),
                 None => loro(map.delete(&key)),
-            }
+            };
+            journal.record(&root, &key, was, raw);
+            done
         };
         if self.edits.is_empty() {
             let indexes: BTreeSet<u32> = old.keys().chain(new.keys()).copied().collect();
@@ -1419,31 +1606,20 @@ fn read_returned(
     );
 }
 
-fn undo_manager(doc: &LoroDoc, step: &Arc<Mutex<LoroValue>>) -> UndoManager {
-    let mut undo = UndoManager::new(doc);
-    undo.set_merge_interval(0);
-    for origin in [PLAIN_ORIGIN, RECORD_ORIGIN, REPAIR_ORIGIN] {
-        undo.add_exclude_origin_prefix(origin);
-    }
-    let (push, pop) = (step.clone(), step.clone());
-    undo.set_on_push(Some(Box::new(move |_, _, _| UndoItemMeta { value: lock(&push).clone(), cursors: Vec::new() })));
-    undo.set_on_pop(Some(Box::new(move |_, _, meta| *lock(&pop) = meta.value)));
-    undo
-}
-
 struct Writer<'a> {
     doc: &'a LoroDoc,
     id: &'a str,
     tiles: LoroMap,
-    maps: HashMap<(u32, u32), LoroMap>,
+    maps: HashMap<(u32, u32), (LoroMap, String)>,
     fragile: &'a mut HashSet<(Line, Line)>,
+    journal: &'a mut Journal,
     wrote: bool,
     new_tiles: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
-    fn new(doc: &'a LoroDoc, id: &'a str, fragile: &'a mut HashSet<(Line, Line)>) -> Writer<'a> {
-        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile, wrote: false, new_tiles: Vec::new() }
+    fn new(doc: &'a LoroDoc, id: &'a str, fragile: &'a mut HashSet<(Line, Line)>, journal: &'a mut Journal) -> Writer<'a> {
+        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile, journal, wrote: false, new_tiles: Vec::new() }
     }
 
     fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, text: Option<String>) -> Result<(), Error> {
@@ -1452,26 +1628,27 @@ impl<'a> Writer<'a> {
             self.fragile.remove(&(row.clone(), col.clone()));
         }
         let (key, tile) = (schema::cell_key(&row, &col), schema::tile_of((lines.rows.root(&row), lines.cols.root(&col))));
-        let map = match self.maps.get(&tile) {
-            Some(m) => m.clone(),
-            None => {
-                let name = schema::tile_key(tile);
-                if self.tiles.get(&name).is_none() {
-                    self.new_tiles.push(name);
-                }
-                let m = self.doc.get_map(&*schema::cells_root(self.id, tile));
-                self.maps.insert(tile, m.clone());
-                m
+        if !self.maps.contains_key(&tile) {
+            let name = schema::tile_key(tile);
+            if self.tiles.get(&name).is_none() {
+                self.new_tiles.push(name);
             }
-        };
-        if map_string(&map, &key) == text {
+            let root = schema::cells_root(self.id, tile);
+            self.maps.insert(tile, (self.doc.get_map(&*root), root));
+        }
+        let (map, root) = &self.maps[&tile];
+        let was = undo::raw_string(map, &key);
+        if undo::same(was.as_deref(), text.as_deref()) {
             return Ok(());
         }
         self.wrote = true;
-        match text {
-            Some(text) => loro(map.insert(&key, text)),
+        let raw = self.journal.stamp(text, was.as_deref());
+        let done = match &raw {
+            Some(text) => loro(map.insert(&key, text.as_str())),
             None => loro(map.delete(&key)),
-        }
+        };
+        self.journal.record(root, &key, was, raw);
+        done
     }
 }
 
@@ -1538,6 +1715,55 @@ fn room_names(doc: &LoroDoc) -> Vec<(String, String)> {
     ids.into_iter().zip(names).collect()
 }
 
+fn lists_apply(list: &LoroMovableList, ops: &[ListOp], dry: bool) -> Result<(Vec<ListOp>, bool), Error> {
+    let mut current = list_ids(list);
+    let mut inverse = Vec::new();
+    let mut effective = false;
+    for op in ops.iter().rev() {
+        match op {
+            ListOp::Insert { id } => {
+                if let Some(at) = current.iter().position(|x| x == id) {
+                    if !dry {
+                        loro(list.delete(at, 1))?;
+                    }
+                    let after = at.checked_sub(1).map(|p| current[p].clone());
+                    current.remove(at);
+                    inverse.push(ListOp::Delete { id: id.clone(), after });
+                    effective = true;
+                }
+            }
+            ListOp::Delete { id, after } => {
+                if !current.contains(id) {
+                    let target = after.as_ref().and_then(|a| current.iter().position(|x| x == a)).map_or(0, |p| p + 1);
+                    if !dry {
+                        loro(list.insert(target, id.as_str()))?;
+                    }
+                    current.insert(target, id.clone());
+                    inverse.push(ListOp::Insert { id: id.clone() });
+                    effective = true;
+                }
+            }
+            ListOp::Move { id, after } => {
+                if let Some(at) = current.iter().position(|x| x == id) {
+                    let target = after.as_ref().and_then(|a| current.iter().position(|x| x == a)).map_or(0, |p| p + 1);
+                    let to = if at < target { target - 1 } else { target };
+                    if to != at {
+                        let was_after = at.checked_sub(1).map(|p| current[p].clone());
+                        if !dry {
+                            loro(list.mov(at, to))?;
+                        }
+                        let moved = current.remove(at);
+                        current.insert(to, moved);
+                        inverse.push(ListOp::Move { id: id.clone(), after: was_after });
+                        effective = true;
+                    }
+                }
+            }
+        }
+    }
+    Ok((inverse, effective))
+}
+
 /// The items of `a` in the longest run, in order but not necessarily adjacent, that `b` has too:
 /// the sheets that kept their order while the others moved.
 fn longest_common(a: &[u64], b: &[u64]) -> HashSet<u64> {
@@ -1573,7 +1799,7 @@ fn read_fields(map: &LoroMap) -> Fields {
     let mut out = Fields::new();
     map.for_each(|key, value| {
         if let ValueOrContainer::Value(LoroValue::String(s)) = value
-            && let Ok(v) = serde_json::from_str(&s)
+            && let Ok(v) = serde_json::from_str(undo::untag(&s))
         {
             out.insert(key.to_string(), v);
         }
@@ -1699,7 +1925,7 @@ fn read_formats(doc: &LoroDoc, id: &str, rows: bool, axis: &Axis, table: &mut St
         let (Some(i), ValueOrContainer::Value(LoroValue::String(text))) = (Line::parse(key).and_then(|l| axis.index_of(&l)), value) else {
             return;
         };
-        if let Some(info) = fields::line_from(&text, table, |k| cache.style(k, || map_string(&styles_map, k))) {
+        if let Some(info) = fields::line_from(undo::untag(&text), table, |k| cache.style(k, || map_string(&styles_map, k))) {
             out.insert(i, info);
         }
     });
@@ -1724,7 +1950,10 @@ fn read_cells(
                 return;
             }
             let (Some(at), ValueOrContainer::Value(LoroValue::String(text))) = (located(host, key, tile), value) else { return };
-            let read = cell_from(&text, (at, Some(host)), book, table, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)));
+            if undo::untag(&text).is_empty() {
+                return;
+            }
+            let read = cell_from(undo::untag(&text), (at, Some(host)), book, table, &mut interned, |k| cache.style(k, || map_string(&styles_map, k)));
             put(at, (&row, &col), read);
         });
     }

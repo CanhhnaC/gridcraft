@@ -44,7 +44,7 @@ pub(crate) struct Pending {
 #[derive(Default)]
 pub(crate) struct Tracker {
     known: VersionVector,
-    mine: HashMap<(String, String), ID>,
+    mine: HashMap<(String, String), (ID, Option<String>)>,
     lines: HashMap<String, VecDeque<ID>>,
     placed: HashMap<String, VecDeque<ID>>,
     typed: HashMap<String, ID>,
@@ -99,7 +99,8 @@ impl Tracker {
         if let Some(end) = vv.get(&peer).copied().filter(|end| *end > self.known.get(&peer).copied().unwrap_or(0)) {
             let id = ID::new(peer, end - 1);
             for written in pending.writes {
-                self.mine.insert(written, id);
+                let text = crate::undo::text_of(crate::undo::raw_string(&doc.get_map(&*written.0), &written.1).as_deref()).map(str::to_string);
+                self.mine.insert(written, (id, text));
             }
             for sheet in pending.lines {
                 remember(&mut self.lines, &sheet, id);
@@ -150,8 +151,11 @@ impl Tracker {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();
         for (root, key) in changed {
-            let Some(mine) = self.mine.remove(&(root.clone(), key.clone())) else { continue };
+            let Some((mine, text)) = self.mine.remove(&(root.clone(), key.clone())) else { continue };
             let map = doc.get_map(&**root);
+            if crate::undo::text_of(crate::undo::raw_string(&map, key).as_deref()) == text.as_deref() {
+                continue;
+            }
             let editor = map.get_last_editor(key);
             let lost = arrived.iter().any(|a| Some(a.last.peer) == editor && a.roots.contains(root) && at_once(doc, a.last, mine));
             if let (true, Some(n)) = (lost, replaced(root)) {

@@ -83,7 +83,8 @@ impl Peer {
         fetch_media(&self.link);
         let own = self.own_ops();
         self.s.collab_import(self.doc, bytes).expect("import");
-        assert_eq!(self.own_ops(), own, "an apply wrote to the document");
+        let mends = !self.link.doc().get_map("undone").is_empty();
+        assert!(mends || self.own_ops() == own, "an apply wrote to the document");
         self.check("receive");
     }
 

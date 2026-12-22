@@ -60,6 +60,19 @@ impl Styles {
         Some(named)
     }
 
+    pub fn named(&mut self, style: &Style, normal: &Style) -> Option<String> {
+        if style == normal {
+            return None;
+        }
+        let json = json(style);
+        let key = hash(&json);
+        if !self.by_key.contains_key(&key) {
+            self.by_key.insert(key.clone(), style.clone());
+            self.fresh.push(Named { key: key.clone(), json });
+        }
+        Some(key)
+    }
+
     pub fn take_new(&mut self) -> Vec<Named> {
         std::mem::take(&mut self.fresh)
     }

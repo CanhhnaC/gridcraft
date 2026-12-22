@@ -145,7 +145,7 @@ fn objects(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
     }
 }
 
-fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
+pub(crate) fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
     let names = ["Plan", "Data", "plan", "Q1", "Sheet1"];
     match rng.below(100) {
         0..=21 => vec![("cell.set", json!({"cell": cell(rng), "input": input(rng)}))],

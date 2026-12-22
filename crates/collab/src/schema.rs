@@ -19,6 +19,7 @@
 //! | `cells:<id>:<tile row>:<tile column>` | map | `<row line>,<column line>` → the cell ([`crate::cells`]) |
 //! | `objects:<id>` | map | `<field>/<key>` → an entry of one of the sheet's object lists and its place in the list ([`crate::blocks`]) |
 //! | `attached:<id>` | map | `<field>/<row line>,<column line>` → a comment, hyperlink or cell picture |
+//! | `undone` | map | the ledger of undone writes ([`crate::undo`]): `<step id>\u{1}<root>\u{1}<key>` → the text the entry held before the step |
 //! | `names` | map | `<scope sheet id>/<name in lower case>` → a defined name and its place in the list, its scope by sheet id |
 //!
 //! A picture's bytes are not in the document: its `data` holds the sha256 of its bytes, which the
@@ -37,7 +38,7 @@ use crate::axis::Line;
 
 /// The CRDT schema version. A room written with another number is not opened; one that changes
 /// to another number while open stops syncing and turns read-only.
-pub const SCHEMA: u32 = 2;
+pub const SCHEMA: u32 = 3;
 
 pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";
@@ -120,6 +121,7 @@ pub(crate) enum Root<'a> {
     Styles,
     Sheets,
     Names,
+    Undone,
     Sheet(&'a str),
     Objects(&'a str),
     Attached(&'a str),
@@ -136,6 +138,7 @@ pub(crate) fn parse_root(name: &str) -> Option<Root<'_>> {
         STYLES => return Some(Root::Styles),
         SHEETS => return Some(Root::Sheets),
         NAMES => return Some(Root::Names),
+        crate::undo::LEDGER => return Some(Root::Undone),
         _ => {}
     }
     let (kind, rest) = name.split_once(':')?;

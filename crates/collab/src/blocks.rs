@@ -41,6 +41,7 @@ use crate::formula::SheetLines;
 use crate::media::Media;
 use crate::replica::lock;
 use crate::schema;
+use crate::undo::{Journal, raw_string, untag};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Entry {
@@ -55,20 +56,35 @@ pub(crate) struct Blocks<'a> {
     pub map: LoroMap,
     media: &'a Mutex<Media>,
     pub written: &'a mut Vec<(String, String)>,
+    journal: Option<&'a mut Journal>,
 }
 
 impl<'a> Blocks<'a> {
-    pub fn new(doc: &LoroDoc, media: &'a Mutex<Media>, root: String, written: &'a mut Vec<(String, String)>) -> Blocks<'a> {
-        Blocks { map: doc.get_map(&*root), root, media, written }
+    pub fn new(
+        doc: &LoroDoc,
+        media: &'a Mutex<Media>,
+        root: String,
+        written: &'a mut Vec<(String, String)>,
+        journal: Option<&'a mut Journal>,
+    ) -> Blocks<'a> {
+        Blocks { map: doc.get_map(&*root), root, media, written, journal }
     }
 
     pub fn put(&mut self, key: &str, text: Option<String>) -> Result<(), LoroError> {
-        if map_string(&self.map, key) == text {
+        let was = raw_string(&self.map, key);
+        if crate::undo::same(was.as_deref(), text.as_deref()) {
             return Ok(());
         }
-        match &text {
+        let raw = match &self.journal {
+            Some(j) => j.stamp(text, was.as_deref()),
+            None => text,
+        };
+        match &raw {
             Some(t) => self.map.insert(key, t.as_str())?,
             None => self.map.delete(key)?,
+        }
+        if let Some(j) = &mut self.journal {
+            j.record(&self.root, key, was, raw);
         }
         self.written.push((self.root.clone(), key.to_string()));
         Ok(())
@@ -84,10 +100,7 @@ impl<'a> Blocks<'a> {
 }
 
 pub(crate) fn map_string(map: &LoroMap, key: &str) -> Option<String> {
-    match map.get(key)? {
-        ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
-        _ => None,
-    }
+    raw_string(map, key).map(|s| untag(&s).to_string()).filter(|s| !s.is_empty())
 }
 
 fn split_key<'k>(key: &'k str, fields: &[&'static str]) -> Option<(&'static str, &'k str)> {
@@ -111,7 +124,7 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fiel
     let mut media = lock(media);
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        if let Some((z, v)) = read_block(&text) {
+        if let Some((z, v)) = read_block(untag(&text)) {
             found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v)));
         }
     });
@@ -358,7 +371,9 @@ pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLi
     doc.get_map(&*schema::attached_root(lines.id)).for_each(|key, value| {
         let (Some((field, cell)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_ATTACHED), value) else { return };
         let Some((row, col)) = schema::parse_cell_key(cell) else { return };
-        let (Some(r), Some(c), Ok(v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(&text)) else { return };
+        let (Some(r), Some(c), Ok(v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(untag(&text))) else {
+            return;
+        };
         found.entry(field).or_default().push((CellRef::new(r, c), media.resolved((lines.id, field), v)));
     });
     found.into_iter().filter_map(|(field, entries)| Some((field.to_string(), attached_json(field, entries)?))).collect()
@@ -424,7 +439,7 @@ pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, 
     let mut found: Vec<(f64, String, Json)> = Vec::new();
     doc.get_map(schema::NAMES).for_each(|key, value| {
         let ValueOrContainer::Value(LoroValue::String(text)) = value else { return };
-        let Some((z, mut v)) = read_block(&text) else { return };
+        let Some((z, mut v)) = read_block(untag(&text)) else { return };
         if let Some(slot) = v.get_mut("scope") {
             match slot.as_str().map(|id| sheet_ids.iter().position(|s| s == id)) {
                 Some(Some(i)) => *slot = Json::from(i),

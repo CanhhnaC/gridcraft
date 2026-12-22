@@ -82,6 +82,28 @@ pub(crate) fn encode(cell: &Cell, style: Option<&str>, ids: impl FnOnce(&Formula
     serde_json::to_string(&wire).unwrap_or_else(|_| line('_', ""))
 }
 
+pub(crate) fn split_style(text: &str) -> Option<(String, Option<String>)> {
+    if text.starts_with('{') {
+        let mut wire: Wire = serde_json::from_str(text).ok()?;
+        let key = wire.s.take().filter(|s| !s.is_empty());
+        return Some((serde_json::to_string(&wire).ok()?, key));
+    }
+    let mut chars = text.chars();
+    let kind = chars.next()?;
+    let (style, payload) = chars.as_str().split_once(':')?;
+    Some((format!("{kind}:{payload}"), (!style.is_empty()).then(|| style.to_string())))
+}
+
+pub(crate) fn join_style(content: &str, key: Option<&str>) -> Option<String> {
+    if content.starts_with('{') {
+        let mut wire: Wire = serde_json::from_str(content).ok()?;
+        wire.s = key.map(str::to_string);
+        return serde_json::to_string(&wire).ok();
+    }
+    let kind = content.chars().next()?;
+    Some(format!("{kind}{}{}", key.unwrap_or(""), &content[kind.len_utf8()..]))
+}
+
 /// The formula as a saved workbook gives it: the text as written, its tree parsed again.
 fn formula(text: String, array: Option<RangeRef>, dynamic: bool) -> Formula {
     let expr = gridcraft_formula::parse(&text).ok().map(Arc::new);

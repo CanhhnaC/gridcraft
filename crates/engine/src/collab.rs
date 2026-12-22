@@ -242,6 +242,7 @@ impl Session {
         let mut redecoded = 0;
         let mut notices = Vec::new();
         let mut moved = Vec::new();
+        replica.set_mend(d.collab == Mode::Edit);
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replica.apply(&before, crate::cmd::sheet::apply_line_edits, |wb, applied| {
                 redecoded = applied.redecoded;
