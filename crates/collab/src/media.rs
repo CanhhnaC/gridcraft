@@ -32,6 +32,11 @@ fn named(text: &str) -> Option<&str> {
     text.strip_prefix(MARK).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
 }
 
+/// Whether `data` is a picture's: a hash, or bytes.
+pub(crate) fn holds(data: &str) -> bool {
+    named(data).is_some() || b64::decode(data).is_some()
+}
+
 impl Media {
     pub fn hashed(&mut self, field: &str, v: &Json) -> Json {
         let mut v = v.clone();

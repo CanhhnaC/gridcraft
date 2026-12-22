@@ -210,13 +210,24 @@ fn sessions_that_change_objects_and_lines_at_once_agree() {
         for _ in 0..3 {
             for _ in 0..4 {
                 let who = rng.below(3);
-                let (id, p) = match rng.below(8) {
+                let (id, p) = match rng.below(9) {
                     0..=2 => object(&mut rng, "Span"),
-                    3..=6 => lines(&mut rng),
+                    3 => {
+                        let row = 1 + rng.below(6);
+                        (
+                            "home.mergeCenter",
+                            json!({"range": if rng.below(2) == 0 { format!("A{row}:A{}", row + 1) } else { format!("A{row}:B{row}") }}),
+                        )
+                    }
+                    4..=7 => lines(&mut rng),
                     _ => (rng.pick(&["edit.undo", "edit.redo"]), json!({})),
                 };
                 let ok = peers[who].run(id, p.clone()).is_ok();
                 done.push((who, id, p, ok));
+                if rng.below(3) == 0 {
+                    settle(&mut peers);
+                    done.push((9, "settle", json!({}), true));
+                }
             }
             settle(&mut peers);
             done.push((9, "settle", json!({}), true));

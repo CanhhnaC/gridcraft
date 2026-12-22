@@ -1458,6 +1458,9 @@ impl Replica {
                 None => SHEET_REST.to_vec(),
             };
             let (json, old_json) = (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default());
+            if !keys.contains(&"merges") && !sheet_edits.is_empty() && self.keys.get(id).is_some_and(|k| k.contains_key(blocks::COLLAPSED)) {
+                keys.push("merges");
+            }
             if !sheet_edits.is_empty() || reads_moved {
                 // Lines that moved change what the ranges kept by id read as, so every object the
                 // sheet has is written again if what the document holds no longer reads as it.
@@ -1503,14 +1506,25 @@ impl Replica {
                             loro(w.put(&format!("{field}/{}", e.key), None))?;
                         }
                     }
+                    let mut collapsed = Vec::new();
+                    if field == "merges" {
+                        let (grown, still) = blocks::grown_back(known.remove(blocks::COLLAPSED).unwrap_or_default(), host, &book);
+                        for e in grown {
+                            loro(w.put(&format!("{field}/{}", e.key), None))?;
+                        }
+                        collapsed = still;
+                    }
                     let was = known.get(field).map_or(&[][..], Vec::as_slice);
-                    let mut now = loro(blocks::write_list(&mut w, field, (old_list.as_ref(), was), new_list.as_ref(), &mut mint))?;
-                    let mut at = 0;
-                    now.retain(|_| {
-                        at += 1;
-                        !hidden.contains(&(at - 1))
-                    });
-                    known.insert(field, now);
+                    let now = loro(blocks::write_list(&mut w, field, (old_list.as_ref(), was), new_list.as_ref(), &mut mint))?;
+                    let mut hidden = hidden.into_iter().peekable();
+                    let (unseen, now): (Vec<_>, Vec<_>) = now.into_iter().enumerate().partition(|(at, _)| hidden.next_if_eq(at).is_some());
+                    if field == "merges" {
+                        collapsed.extend(unseen.into_iter().map(|(_, e)| e));
+                    }
+                    known.insert(field, now.into_iter().map(|(_, e)| e).collect());
+                    if !collapsed.is_empty() {
+                        known.insert(blocks::COLLAPSED, collapsed);
+                    }
                 }
                 self.kept.insert(id.clone(), encode_kept(&json, host, &book));
                 let mut w = Blocks::new(doc, &self.link.media, schema::attached_root(id), &mut self.pending.writes, Some(&mut self.journal));
