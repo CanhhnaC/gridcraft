@@ -29,11 +29,17 @@ fn has_value(cell: &Cell) -> bool {
 
 type Row = Arc<BTreeMap<u32, Cell>>;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Band {
     rows: BTreeMap<u32, Row>,
     #[serde(skip)]
     journal: Journal,
+}
+
+impl PartialEq for Band {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
 }
 
 const JOURNAL_LIMIT: usize = 256;
@@ -53,12 +59,6 @@ struct Journal {
 impl Default for Journal {
     fn default() -> Self {
         Journal { lineage: stamp(), writes: Vec::new() }
-    }
-}
-
-impl PartialEq for Journal {
-    fn eq(&self, _: &Self) -> bool {
-        true
     }
 }
 

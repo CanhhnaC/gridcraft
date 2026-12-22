@@ -701,7 +701,7 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
         }
     }
     let revision = d.revision;
-    let before = (d.wb.clone(), d.selection.clone(), d.line_edits.len());
+    let before = (d.wb.clone(), d.selection.clone(), d.edit_log());
     // Inside an undo group the nested steps add no undo entries of their own.
     let nested_entries = !s.in_group(d.uid);
     let result = insert_copied_steps(s, &clip, sheet, at, shift, cut);
@@ -722,7 +722,7 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
         Err(e) => {
             d.wb = before.0;
             d.selection = before.1;
-            d.line_edits.truncate(before.2);
+            d.cut_edit_log(before.2);
             d.calc.rebuild(&d.wb);
             s.clipboard = Some(clip);
             Err(e)

@@ -114,7 +114,7 @@ struct OpenGroup {
     /// Where the recording was when the group began (`None` when nothing was recording): a
     /// rollback takes back the steps recorded since, as it takes back their edits.
     recorded: Option<(u64, u64)>,
-    line_edits: (usize, usize),
+    edit_log: EditLog,
 }
 
 /// Where the last [`Session::group_end`] or [`Session::group_rollback`] left its document: the
@@ -247,6 +247,14 @@ pub struct DocState {
     pub moved_cells: Vec<u64>,
 }
 
+/// How far a document's [`DocState::line_edits`] and [`DocState::moved_cells`] reached, for
+/// whatever puts an earlier workbook back to cut both back with it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct EditLog {
+    line_edits: usize,
+    moved_cells: usize,
+}
+
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 const UNDO_LIMIT: usize = 100;
 /// Past this many entries the journal drops its oldest half.
@@ -369,6 +377,15 @@ impl std::io::Write for ByteCounter {
 }
 
 impl DocState {
+    pub(crate) fn edit_log(&self) -> EditLog {
+        EditLog { line_edits: self.line_edits.len(), moved_cells: self.moved_cells.len() }
+    }
+
+    pub(crate) fn cut_edit_log(&mut self, to: EditLog) {
+        self.line_edits.truncate(to.line_edits);
+        self.moved_cells.truncate(to.moved_cells);
+    }
+
     /// A document for `wb`, which came from where `trust` says: [`Trust::FromFile`] for anything
     /// read from bytes (a file, a download, a recovery copy), [`Trust::Local`] only for a workbook
     /// made in this session.
@@ -1041,7 +1058,7 @@ impl Session {
         let external_zoom = (self.depth == 0 && id != "macro.debug" && self.macro_debug.as_ref().is_some_and(|d| !d.stepping()))
             .then_some((self.prefs.default_zoom, self.default_zoom_writes));
         let mut before = self.active().map(|d| (d.uid, d.wb.clone(), d.selection.clone()));
-        let line_edits_before = self.active().map_or(0, |d| d.line_edits.len());
+        let edit_log_before = self.active().map_or_else(EditLog::default, DocState::edit_log);
         let moves_cells =
             matches!(id, "data.sort" | "data.sortAscending" | "data.sortDescending" | "home.insertCells" | "home.deleteCells" | "range.move")
                 || (matches!(id, "edit.paste" | "edit.pasteSpecial") && self.clipboard.as_ref().is_some_and(|c| c.cut));
@@ -1132,7 +1149,7 @@ impl Session {
                 {
                     d.wb = wb.clone();
                     d.selection = sel.clone();
-                    d.line_edits.truncate(line_edits_before);
+                    d.cut_edit_log(edit_log_before);
                     if let Some((undo, redo)) = history_before {
                         d.undo = undo;
                         d.redo = redo;
@@ -1307,7 +1324,7 @@ impl Session {
             selection: d.selection.clone(),
             redo: d.redo.clone(),
             recorded: self.recorder.as_ref().map(record::Recorder::mark),
-            line_edits: (d.line_edits.len(), d.moved_cells.len()),
+            edit_log: d.edit_log(),
         };
         let token = GroupToken { id: g.id, doc: g.doc };
         self.next_group = self.next_group.saturating_add(1);
@@ -1406,8 +1423,7 @@ impl Session {
         if restored {
             d.wb = g.wb;
         }
-        d.line_edits.truncate(g.line_edits.0);
-        d.moved_cells.truncate(g.line_edits.1);
+        d.cut_edit_log(g.edit_log);
         d.selection = g.selection;
         d.undo.truncate(g.start);
         d.redo = g.redo;

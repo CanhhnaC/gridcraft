@@ -52,8 +52,8 @@ pub(crate) const MOVES_MESSAGE: &str = "moves:";
 
 /// Rows and columns per tile. Loro decodes a container whole the first time it is read, so a tile
 /// of at most 2,048 cells keeps the first edit in a part of the sheet cheap whatever its shape.
-pub(crate) const TILE_ROWS: u32 = 64;
-pub(crate) const TILE_COLS: u32 = 32;
+pub const TILE_ROWS: u32 = 64;
+pub const TILE_COLS: u32 = 32;
 
 pub(crate) fn sheet_root(id: &str) -> String {
     format!("sheet:{id}")

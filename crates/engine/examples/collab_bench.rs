@@ -16,6 +16,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gridcraft_collab::schema::{TILE_COLS, TILE_ROWS};
 use gridcraft_core::{CellRef, Value};
 use gridcraft_engine::collab::Link;
 use gridcraft_engine::{DocState, Session, Trust};
@@ -147,7 +148,7 @@ fn main() {
 }
 
 fn tile(at: CellRef) -> (u32, u32) {
-    (at.row / 64, at.col / 32)
+    (at.row / TILE_ROWS, at.col / TILE_COLS)
 }
 
 fn workbook(rows: u32, cols: u32) -> Workbook {
