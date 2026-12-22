@@ -25,6 +25,17 @@ fn absolute(rng: &mut Rng) -> String {
     format!("${}${}", ["A", "B", "C", "D"][rng.below(4)], 1 + rng.below(12))
 }
 
+/// The first cell of a rule's range as its formulas name it: `C4`, `$C4` or `C$4`.
+fn first_cell(rng: &mut Rng, area: &str) -> String {
+    let cell = area.split(':').next().unwrap_or(area);
+    let (col, row) = cell.split_at(1);
+    match rng.below(3) {
+        0 => cell.to_string(),
+        1 => format!("${col}{row}"),
+        _ => format!("{col}${row}"),
+    }
+}
+
 fn object(rng: &mut Rng, name: &str) -> (&'static str, Json) {
     match rng.below(10) {
         0 => ("insert.chart", json!({"range": area(rng), "at": at(rng), "type": rng.pick(&["column", "line", "pie"])})),
@@ -33,10 +44,19 @@ fn object(rng: &mut Rng, name: &str) -> (&'static str, Json) {
             "home.conditionalFormat",
             json!({"range": area(rng), "rule": {"type": "cellIs", "operator": "greater", "value": format!("{}", rng.below(9)), "preset": "lightRedFill"}}),
         ),
-        3 => (
-            "home.conditionalFormat",
-            json!({"range": area(rng), "rule": {"type": "expression", "formula": format!("={}>{}", absolute(rng), rng.below(9)), "preset": "greenFill"}}),
-        ),
+        3 => {
+            let area = area(rng);
+            let of = if rng.below(4) == 0 { absolute(rng) } else { first_cell(rng, &area) };
+            (
+                "home.conditionalFormat",
+                json!({"range": area, "rule": {"type": "expression", "formula": format!("={of}>{}", rng.below(9)), "preset": "greenFill"}}),
+            )
+        }
+        4 if rng.below(2) == 0 => {
+            let area = area(rng);
+            let of = first_cell(rng, &area);
+            ("data.validation", json!({"range": area, "type": "custom", "formula1": format!("={of}>0")}))
+        }
         4 => ("data.validation", json!({"range": area(rng), "type": "whole", "operator": "greater", "formula1": format!("{}", rng.below(9))})),
         5 => ("formulas.defineName", json!({"name": name, "refersTo": format!("=Sheet1!{}", area(rng)), "scope": "Workbook"})),
         6 => ("home.mergeCenter", json!({"range": area(rng)})),
@@ -161,4 +181,76 @@ fn lines_moving_while_an_object_is_edited_leave_every_range_where_one_session_wo
     let compared = (0..seeds).filter(|seed| run_seed(*seed)).count();
     eprintln!("{compared} of {seeds} seeds compared with a session that edits in turn");
     assert!(compared as u64 * 10 >= seeds * 9, "too many seeds left out");
+}
+
+/// Objects, lines and undos from three sessions that see each other only now and then: all of them
+/// and one that joins afterwards hold the same workbook, with no two merged areas overlapping.
+#[test]
+fn sessions_that_change_objects_and_lines_at_once_agree() {
+    let seeds = env("GRIDCRAFT_COLLAB_RANGE_SEEDS").unwrap_or(100);
+    for seed in 0..seeds {
+        let mut rng = Rng::seeded(seed ^ 0x5eed);
+        let mut a = Peer::seed(None);
+        let elsewhere = [
+            ("home.insertSheet", json!({"name": "Other"})),
+            ("insert.sparkline", json!({"range": format!("Sheet1!{}", area(&mut rng)), "location": "F3", "type": "line"})),
+            (
+                "home.conditionalFormat",
+                json!({"range": "A1:A3", "rule": {"type": "expression", "formula": "=SUM(Sheet1!$B$3:$C$6)>1", "preset": "greenFill"}}),
+            ),
+            ("sheet.activate", json!({"sheet": 0})),
+        ];
+        for (id, p) in setup(&mut rng).into_iter().chain(elsewhere) {
+            let _ = a.run(id, p);
+        }
+        let snapshot = a.snapshot();
+        let mut peers = vec![a, Peer::join(&snapshot), Peer::join(&snapshot)];
+        settle(&mut peers);
+        let mut done = Vec::new();
+        for _ in 0..3 {
+            for _ in 0..4 {
+                let who = rng.below(3);
+                let (id, p) = match rng.below(8) {
+                    0..=2 => object(&mut rng, "Span"),
+                    3..=6 => lines(&mut rng),
+                    _ => (rng.pick(&["edit.undo", "edit.redo"]), json!({})),
+                };
+                let ok = peers[who].run(id, p.clone()).is_ok();
+                done.push((who, id, p, ok));
+            }
+            settle(&mut peers);
+            done.push((9, "settle", json!({}), true));
+        }
+        let first = View::of(peers[0].wb());
+        let late = Peer::join(&peers[0].snapshot());
+        for (i, p) in peers.iter().chain([&late]).enumerate().skip(1) {
+            if let Some(d) = first.difference(&View::of(p.wb())) {
+                panic!("seed {seed}: sessions 0 and {i} differ at {d}\n{done:#?}");
+            }
+        }
+        let merges = &peers[0].wb().sheets[0].merges;
+        let clash = merges.iter().enumerate().any(|(i, m)| merges[..i].iter().any(|n| m.intersects(n)));
+        assert!(!clash, "seed {seed}: {merges:?}\n{done:#?}");
+    }
+}
+
+#[test]
+fn columns_put_back_where_a_range_lost_its_end_stay_out_of_it_for_everyone() {
+    let mut a = Peer::seed(None);
+    a.run("formulas.defineName", json!({"name": "Span", "refersTo": "=Sheet1!B8:D10", "scope": "Workbook"})).unwrap();
+    a.run("home.insertSheet", json!({"name": "Other"})).unwrap();
+    a.run("insert.sparkline", json!({"range": "Sheet1!B8:D8", "location": "F3", "type": "line"})).unwrap();
+    a.run("sheet.activate", json!({"sheet": 0})).unwrap();
+    let b = Peer::join(&a.snapshot());
+    let mut peers = vec![a, b];
+    settle(&mut peers);
+    peers[0].run("home.deleteColumns", json!({"cols": "C:D"})).unwrap();
+    settle(&mut peers);
+    peers[0].run("home.insertColumns", json!({"cols": "C:D"})).unwrap();
+    settle(&mut peers);
+    for p in &peers {
+        assert_eq!(p.wb().names.iter().map(|n| n.formula.as_str()).collect::<Vec<_>>(), ["Sheet1!B8:B10"]);
+        let other = p.wb().sheets.iter().find(|s| s.name == "Other").expect("the other sheet");
+        assert_eq!(other.sparklines[0].source, "Sheet1!B8:B8");
+    }
 }
