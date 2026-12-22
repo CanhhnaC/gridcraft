@@ -27,6 +27,7 @@ gridcraft-ui-egui = { path = "crates/ui-egui" }
 gridcraft-mcp = { path = "crates/mcp" }
 gridcraft-pdf = { path = "crates/pdf" }
 gridcraft-math = { path = "crates/math" }
+gridcraft-collab = { path = "crates/collab" }
 # Every craft-libs crate (craft-update, craft-window and the file-format crates here, craft-ui in
 # ui-egui, craft-print in the app, craft-web-api and craft-web-host in the web app) comes from one
 # craft-libs revision.
@@ -62,6 +63,8 @@ craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "d52
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "d525cf04982a102cd219b437c96f4823b831d436", version = "0.1.0" }
 
 # foundation
+# The CRDT behind real-time co-editing (`gridcraft-collab`); the collab server takes the same version.
+loro = "=1.21.2"
 thiserror = "2"
 # Command lines: clap derive types, with completions and man pages generated from them (RFC-0018).
 clap = { version = "4", features = ["derive"] }

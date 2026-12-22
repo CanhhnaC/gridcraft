@@ -43,6 +43,9 @@ pub fn start() {
         // `data-host="page"` on the canvas opts a page in instead: it runs GridCraft in its own
         // document and talks over DOM `CustomEvent`s on the canvas.
         let bridge = crate::host::Bridge::detect(&canvas);
+        if bridge.is_some() {
+            crate::collab::listen(&canvas);
+        }
         let app_bridge = bridge.clone();
         let result = eframe::WebRunner::new()
             .start(

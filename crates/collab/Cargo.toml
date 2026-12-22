@@ -1,0 +1,16 @@
+[package]
+name = "gridcraft-collab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GridCraft real-time co-editing: the Loro CRDT document kept beside the workbook model"
+
+[lints]
+workspace = true
+
+[dependencies]
+loro = { workspace = true }
+gridcraft-model = { workspace = true }
+
+[dev-dependencies]
+gridcraft-core = { workspace = true }
