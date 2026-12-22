@@ -333,6 +333,45 @@ fn a_kept_part_is_left_out_but_the_name_of_the_app_that_wrote_the_file_is_not() 
 }
 
 #[test]
+fn a_chart_gridcraft_wrote_is_not_left_out_and_one_whose_file_holds_more_is() {
+    use gridcraft_engine::model::preserved::PreservedChart;
+    use gridcraft_engine::{DocState, Trust, io};
+    let seeded = |edit: fn(&mut PreservedChart)| {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["North", 120], ["South", 80]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+        s.execute("insert.chart", json!({"type": "column", "title": "Sales", "at": "D2"})).unwrap();
+        let file = io::save_bytes(&s.doc().unwrap().wb, "book.xlsx").unwrap();
+        let (mut wb, _) = io::open_bytes("book.xlsx", &file).unwrap();
+        let mut kept = (**wb.sheets[0].preserved.as_ref().expect("the chart's part is kept")).clone();
+        assert_eq!(kept.charts.len(), 1);
+        edit(&mut kept.charts[0]);
+        Arc::make_mut(&mut wb.sheets[0]).preserved = Some(Arc::new(kept));
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb, None, "book".into(), Trust::FromFile));
+        s.collab_seed(Link::new()).unwrap()
+    };
+    let details = ["chart details GridCraft doesn't hold, such as fonts, point colours and axis bounds"];
+    assert_eq!(seeded(|_| {}), Vec::<String>::new());
+    assert_eq!(
+        seeded(|k| {
+            let xml = String::from_utf8(k.parts[0].data.to_vec()).unwrap();
+            k.parts[0].data = xml.replace("<c:chart>", "<c:chart><c:dispBlanksAs val=\"zero\"/>").into_bytes().into();
+        }),
+        details
+    );
+    assert_eq!(
+        seeded(|k| {
+            let mut style = k.parts[0].clone();
+            style.name = "xl/charts/style1.xml".into();
+            k.parts.push(style);
+        }),
+        details
+    );
+}
+
+#[test]
 fn joining_replaces_an_untouched_blank_workbook_only() {
     let (a, _b) = pair();
     let room = || {

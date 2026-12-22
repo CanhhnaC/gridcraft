@@ -1878,19 +1878,32 @@ fn read_sheet(
 }
 
 /// Whether `p` holds file content a room leaves out: all of it but the chart sheets, which the
-/// room keeps, and the `fileVersion` element naming the app that last wrote the file, which every
-/// save writes anew.
+/// room keeps, the `fileVersion` element naming the app that last wrote the file, which every
+/// save writes anew, and the original parts of embedded charts, which [`chart_details_left_out`]
+/// judges.
 fn kept_for_the_file(p: Option<&Arc<Preserved>>) -> bool {
     p.is_some_and(|p| {
         let elements = p.elements.iter().filter(|e| e.slot != "fileVersion").cloned().collect();
-        !Preserved { sheets: Vec::new(), elements, ..(**p).clone() }.is_empty()
+        !Preserved { sheets: Vec::new(), charts: Vec::new(), elements, ..(**p).clone() }.is_empty()
     })
+}
+
+/// Whether an embedded chart's original parts hold more than GridCraft writes for the chart: the
+/// room holds the chart as GridCraft read it, and an export writes it from that.
+fn chart_details_left_out(wb: &Workbook) -> bool {
+    wb.sheets
+        .iter()
+        .enumerate()
+        .any(|(si, sheet)| sheet.preserved.as_ref().is_some_and(|p| p.charts.iter().any(|kept| !gridcraft_xlsx::chart_is_own_write(wb, si, kept))))
 }
 
 fn left_out(wb: &Workbook) -> Vec<String> {
     let mut out = Vec::new();
     if kept_for_the_file(wb.preserved.as_ref()) || wb.sheets.iter().any(|s| kept_for_the_file(s.preserved.as_ref())) {
         out.push("parts of the file GridCraft doesn't edit, kept only for saving it again".to_string());
+    }
+    if chart_details_left_out(wb) {
+        out.push("chart details GridCraft doesn't hold, such as fonts, point colours and axis bounds".to_string());
     }
     if wb.preserved_table_styles.is_some() {
         out.push("the file's own table style definitions".to_string());

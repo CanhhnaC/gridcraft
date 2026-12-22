@@ -3372,6 +3372,7 @@ dependencies = [
  "gridcraft-core",
  "gridcraft-formula",
  "gridcraft-model",
+ "gridcraft-xlsx",
  "loro",
  "serde",
  "serde_json",

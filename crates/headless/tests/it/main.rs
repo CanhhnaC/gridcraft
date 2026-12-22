@@ -38,6 +38,7 @@ fn every_sample_goes_into_a_room_and_comes_back_as_it_was() {
     for (name, _) in gridcraft_engine::sample::SAMPLES {
         let file = xlsx(&gridcraft_engine::sample::build(name).expect("a sample"));
         let room = import(&file, &Limits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(room.left_out, Vec::<String>::new(), "{name}: a file GridCraft wrote leaves nothing out");
         assert_eq!(room.schema, SCHEMA);
         assert_eq!(SCHEMA, 2);
         let back = export(&room.snapshot, &room.media, &Limits::default()).unwrap_or_else(|e| panic!("{name}: {e}"));

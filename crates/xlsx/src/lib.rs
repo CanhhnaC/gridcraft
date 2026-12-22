@@ -248,6 +248,16 @@ impl XlsxKind {
     }
 }
 
+/// Whether `kept`, an embedded chart kept from a file on sheet `si`, is exactly the chart part
+/// GridCraft writes for the chart it was read as: then writing the chart from the model loses
+/// nothing of the file.
+pub fn chart_is_own_write(wb: &Workbook, si: usize, kept: &gridcraft_model::preserved::PreservedChart) -> bool {
+    match kept.parts.as_slice() {
+        [part] => part.rels.is_empty() && *part.data == *chart::write_chart(wb, si, &kept.chart, "").as_bytes(),
+        _ => false,
+    }
+}
+
 /// Writes a workbook as an `.xlsx` package, or as an `.xlsm` one when it holds a VBA project,
 /// with the default [`FunctionInfo`].
 pub fn write_xlsx(wb: &Workbook) -> Result<Vec<u8>, IoError> {

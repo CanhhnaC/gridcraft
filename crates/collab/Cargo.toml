@@ -13,6 +13,7 @@ loro = { workspace = true }
 gridcraft-core = { workspace = true }
 gridcraft-formula = { workspace = true }
 gridcraft-model = { workspace = true }
+gridcraft-xlsx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

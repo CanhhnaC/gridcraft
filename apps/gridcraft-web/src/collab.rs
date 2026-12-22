@@ -165,6 +165,7 @@ impl State {
                 Ok(doc) => self.doc = doc,
                 Err(e) => tell.push((STOPPED, reason(&e.to_string()))),
             }
+            app.after_engine();
         }
         let Some(doc) = self.doc else { return tell };
         let session = &mut app.session;
