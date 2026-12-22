@@ -1,3 +1,4 @@
+use gridcraft_core::RangeRef;
 use gridcraft_engine::UiRequest;
 use gridcraft_engine::collab::{CELLS_MOVED, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
 use gridcraft_engine::core::CellRef;
@@ -383,7 +384,7 @@ fn styles_are_named_by_content_so_the_same_format_made_twice_is_one_style() {
 }
 
 #[test]
-fn a_rule_added_while_rows_go_in_says_its_ranges_may_be_off() {
+fn a_rule_added_while_rows_go_in_follows_them_and_says_nothing() {
     let mut p = room(2);
     quiet(&mut p);
     p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
@@ -391,8 +392,10 @@ fn a_rule_added_while_rows_go_in_says_its_ranges_may_be_off() {
     p[1].run("home.conditionalFormat", json!({"range": "A5:A6", "rule": rule})).unwrap();
     exchange(&mut p);
     same(&p);
+    let moved = RangeRef::parse("A6:A7").expect("a range");
     for q in &mut p {
-        assert!(told(q).contains(&RANGES_MAY_BE_OFF.to_string()));
+        assert_eq!(q.wb().sheets[0].cond_formats[0].ranges, vec![moved]);
+        assert!(!told(q).contains(&RANGES_MAY_BE_OFF.to_string()));
     }
 }
 

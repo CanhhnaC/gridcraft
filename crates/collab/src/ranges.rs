@@ -1,0 +1,507 @@
+//! Ranges and cell references inside objects, as the document keeps them: by line id, as formulas
+//! are ([`crate::formula`]), so lines inserted, deleted or moved by anyone while someone edits an
+//! object leave every range on the cells it was drawn on.
+//!
+//! The model keeps them as positions. In a block's JSON each place a position stands is replaced by
+//! a string that starts with U+0001:
+//!
+//! | Form | Stands for |
+//! | --- | --- |
+//! | `\u{1}c<row>,<col>` | a cell (`{"row":r,"col":c}`), by the ids of its lines |
+//! | `\u{1}r<row>,<col>,<row>,<col>` | a range (`{"start":..,"end":..}`) |
+//! | `\u{1}f<form>` / `\u{1}F<form>` | a formula or reference text, without or with its leading `=` |
+//!
+//! A formula form is [`crate::formula`]'s. Where each form sits is listed per field in [`Walk::entry`]
+//! and [`Walk::whole`]: the object lists (conditional formats, validations, tables, charts, pictures,
+//! shapes, slicers, controls, sparklines, pivots, edit ranges), a sheet's merges, filter range and
+//! print area, and the defined names.
+//!
+//! Reading gives each place the position its lines have now. A deleted line moves a range end in to
+//! the next line that shows (a range left with none is gone), as the engine's own delete does; an
+//! anchor or a pivot's corner collapses onto the line that takes the place; a sparkline's cell, and a
+//! name or a rule left without a range, go away with their line, and come back with it. What cannot be
+//! named by id stays as written ([`Walk::kept`] counts it): a text that is not what printing it gives,
+//! a span of sheets, another workbook, a place beyond the lines the room has.
+//! A floating object that moves and sizes with its cells keeps the size it was written with, so that
+//! size, too, counts as kept.
+
+use gridcraft_core::{MAX_COLS, MAX_ROWS};
+use gridcraft_formula::{Expr, SheetSel};
+use serde_json::Value as Json;
+
+use crate::axis::Axis;
+use crate::formula::{self, Book, SheetLines, index, slot, span};
+
+const MARK: char = '\u{1}';
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Dir {
+    Encode,
+    Decode,
+}
+
+pub(crate) struct Walk<'a> {
+    dir: Dir,
+    host: Option<&'a SheetLines<'a>>,
+    book: &'a Book<'a>,
+    /// Places left as positions or sizes the document cannot move: what a concurrent line change can
+    /// still put out.
+    pub kept: usize,
+    dead: bool,
+}
+
+fn pos(v: &Json) -> Option<(u32, u32)> {
+    let o = v.as_object().filter(|o| o.len() == 2)?;
+    Some((u32::try_from(o.get("row")?.as_u64()?).ok()?, u32::try_from(o.get("col")?.as_u64()?).ok()?))
+}
+
+fn cell_json(row: u32, col: u32) -> Json {
+    serde_json::json!({"row": row, "col": col})
+}
+
+fn range_pos(v: &Json) -> Option<((u32, u32), (u32, u32))> {
+    let o = v.as_object().filter(|o| o.len() == 2)?;
+    Some((pos(o.get("start")?)?, pos(o.get("end")?)?))
+}
+
+fn has_refs(text: &str, parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError>) -> bool {
+    let Ok(e) = parse(text.trim_start_matches('=')) else { return false };
+    let mut hit = false;
+    e.walk(&mut |x| hit |= matches!(x, Expr::Ref(_)));
+    hit
+}
+
+fn parse_name(text: &str) -> Result<Expr, gridcraft_formula::ParseError> {
+    gridcraft_formula::parse_name(text)
+}
+
+/// Whether a reference text names a range that is gone.
+fn broken(text: &str) -> bool {
+    let Ok(e) = gridcraft_formula::parse(text.trim_start_matches('=')) else { return false };
+    let mut hit = false;
+    e.walk(&mut |x| hit |= matches!(x, Expr::Error(gridcraft_core::CellError::Ref)));
+    hit
+}
+
+fn key(axis: &Axis, index: u32) -> Option<String> {
+    axis.line_at(index).map(|l| l.key())
+}
+
+impl<'a> Walk<'a> {
+    pub fn new(dir: Dir, host: Option<&'a SheetLines<'a>>, book: &'a Book<'a>) -> Walk<'a> {
+        Walk { dir, host, book, kept: 0, dead: false }
+    }
+
+    fn cell(&mut self, v: &mut Json, collapse: bool) {
+        let Some(host) = self.host else {
+            self.kept += 1;
+            return;
+        };
+        match self.dir {
+            Dir::Encode => {
+                let ids = pos(v).and_then(|(r, c)| Some((key(host.rows, r)?, key(host.cols, c)?)));
+                match ids {
+                    Some((r, c)) => *v = Json::String(format!("{MARK}c{r},{c}")),
+                    None => self.kept += 1,
+                }
+            }
+            Dir::Decode => match v.as_str().and_then(|s| s.strip_prefix(MARK)?.strip_prefix('c')) {
+                Some(body) => match self.cell_at(host, body, collapse) {
+                    Some((r, c)) => *v = cell_json(r, c),
+                    None => self.dead = true,
+                },
+                None => self.kept += 1,
+            },
+        }
+    }
+
+    fn cell_at(&self, host: &SheetLines<'_>, body: &str, collapse: bool) -> Option<(u32, u32)> {
+        let (r, c) = body.split_once(',')?;
+        if collapse {
+            let at = |axis: &Axis, k: &str, max: u32| Some(slot(axis, k)?.0.min(u64::from(max) - 1) as u32);
+            Some((at(host.rows, r, MAX_ROWS)?, at(host.cols, c, MAX_COLS)?))
+        } else {
+            Some((index(host.rows, r)?, index(host.cols, c)?))
+        }
+    }
+
+    fn range(&mut self, v: &mut Json) {
+        let Some(host) = self.host else {
+            self.kept += 1;
+            return;
+        };
+        match self.dir {
+            Dir::Encode => {
+                let ids = range_pos(v)
+                    .and_then(|((r0, c0), (r1, c1))| Some((key(host.rows, r0)?, key(host.cols, c0)?, key(host.rows, r1)?, key(host.cols, c1)?)));
+                match ids {
+                    Some((r0, c0, r1, c1)) => *v = Json::String(format!("{MARK}r{r0},{c0},{r1},{c1}")),
+                    None => self.kept += 1,
+                }
+            }
+            Dir::Decode => match v.as_str().and_then(|s| s.strip_prefix(MARK)?.strip_prefix('r')) {
+                Some(body) => {
+                    let p: Vec<&str> = body.split(',').collect();
+                    let found = match p.as_slice() {
+                        [r0, c0, r1, c1] => span(host.rows, r0, r1, MAX_ROWS).zip(span(host.cols, c0, c1, MAX_COLS)),
+                        _ => None,
+                    };
+                    match found {
+                        Some(((top, bottom), (left, right))) => {
+                            *v = serde_json::json!({"start": cell_json(top, left), "end": cell_json(bottom, right)});
+                        }
+                        None => self.dead = true,
+                    }
+                }
+                None => self.kept += 1,
+            },
+        }
+    }
+
+    /// A formula or reference text at `v`; `name` reads it as a defined name's definition.
+    fn text(&mut self, v: &mut Json, name: bool) {
+        let Some(s) = v.as_str().map(str::to_string) else { return };
+        let parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError> = if name { parse_name } else { |t| gridcraft_formula::parse(t) };
+        match self.dir {
+            Dir::Encode => {
+                let (eq, body) = s.strip_prefix('=').map_or((false, s.as_str()), |b| (true, b));
+                match self.encode_text(body, parse) {
+                    Some(form) => *v = Json::String(format!("{MARK}{}{form}", if eq { 'F' } else { 'f' })),
+                    None if has_refs(&s, parse) => self.kept += 1,
+                    None => {}
+                }
+            }
+            Dir::Decode => {
+                let Some(rest) = s.strip_prefix(MARK) else {
+                    if has_refs(&s, parse) {
+                        self.kept += 1;
+                    }
+                    return;
+                };
+                let (eq, form) = match rest.chars().next() {
+                    Some('F') => (true, &rest[1..]),
+                    Some('f') => (false, &rest[1..]),
+                    _ => return,
+                };
+                let host = self.host.or_else(|| self.book.sheets.first());
+                if let Some((text, _)) = host.and_then(|h| formula::decode(form, h, self.book)) {
+                    *v = Json::String(if eq { format!("={text}") } else { text });
+                }
+            }
+        }
+    }
+
+    fn encode_text(&self, body: &str, parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError>) -> Option<String> {
+        let expr = parse(body).ok()?;
+        let mut here = false;
+        expr.walk(&mut |x| here |= matches!(x, Expr::Ref(r) if matches!(r.sheet, SheetSel::Current)));
+        let host = match self.host {
+            Some(h) => h,
+            None if here => return None,
+            None => self.book.sheets.first()?,
+        };
+        formula::encode(body, Some(&expr), host, self.book)
+    }
+
+    fn field<'v>(v: &'v mut Json, key: &str) -> Option<&'v mut Json> {
+        v.get_mut(key).filter(|x| !x.is_null())
+    }
+
+    fn texts(&mut self, v: &mut Json, keys: &[&str]) {
+        for k in keys {
+            if let Some(x) = Self::field(v, k) {
+                self.text(x, false);
+            }
+        }
+    }
+
+    /// Every range of the array at `key`; a range gone with its lines leaves the array, and an array
+    /// left empty by that ends the entry.
+    fn ranges(&mut self, v: &mut Json, key: &str) {
+        let Some(Json::Array(items)) = v.get_mut(key) else { return };
+        let was = items.len();
+        let mut kept: Vec<Json> = Vec::with_capacity(was);
+        for mut item in std::mem::take(items) {
+            let before = std::mem::replace(&mut self.dead, false);
+            self.range(&mut item);
+            if !std::mem::replace(&mut self.dead, before) {
+                kept.push(item);
+            }
+        }
+        if kept.is_empty() && was > 0 {
+            self.dead = true;
+        }
+        *items = kept;
+    }
+
+    fn range_at(&mut self, v: &mut Json, key: &str, nullable: bool) {
+        let Some(x) = Self::field(v, key) else { return };
+        let before = std::mem::replace(&mut self.dead, false);
+        self.range(x);
+        let gone = std::mem::replace(&mut self.dead, before);
+        if gone {
+            if nullable {
+                v[key] = Json::Null;
+            } else {
+                self.dead = true;
+            }
+        }
+    }
+
+    fn cell_at_key(&mut self, v: &mut Json, key: &str, collapse: bool) {
+        if let Some(x) = Self::field(v, key) {
+            self.cell(x, collapse);
+        }
+    }
+
+    fn anchor(&mut self, v: &mut Json) {
+        let Some(a) = Self::field(v, "anchor") else { return };
+        if a.get("mode").is_none_or(|m| m.as_str() == Some("MoveAndSize")) {
+            self.kept += 1;
+        }
+        self.cell_at_key(a, "cell", true);
+    }
+
+    fn value_kind(&mut self, v: &mut Json) {
+        if let Some(f) = v.get_mut("Formula") {
+            self.text(f, false);
+        }
+    }
+
+    fn rule(&mut self, rule: &mut Json) {
+        let Some(o) = rule.as_object_mut() else { return };
+        let Some((kind, body)) = o.iter_mut().next() else { return };
+        match kind.as_str() {
+            "CellIs" => self.texts(body, &["a", "b"]),
+            "Expression" => self.texts(body, &["formula"]),
+            "ColorScale" => {
+                if let Some(Json::Array(stops)) = body.get_mut("stops") {
+                    for stop in stops {
+                        if let Some(Json::Array(pair)) = Some(stop)
+                            && let Some(first) = pair.first_mut()
+                        {
+                            self.value_kind(first);
+                        }
+                    }
+                }
+            }
+            "DataBar" => {
+                for k in ["min", "max"] {
+                    if let Some(x) = body.get_mut(k) {
+                        self.value_kind(x);
+                    }
+                }
+            }
+            "IconSet" => {
+                if let Some(Json::Array(items)) = body.get_mut("thresholds") {
+                    items.iter_mut().for_each(|x| self.value_kind(x));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A table's range and its columns: the document keeps the column lines the table had, so that
+    /// a column inserted into the table by another session gets a column of its own, and one
+    /// deleted from it loses its column.
+    fn table(&mut self, v: &mut Json) {
+        let host = self.host;
+        let (Some(host), Some(o)) = (host, v.as_object_mut()) else {
+            self.range_at(v, "range", false);
+            return;
+        };
+        match self.dir {
+            Dir::Encode => {
+                let keys = o.get("range").and_then(range_pos).and_then(|((_, c0), (_, c1))| (c0..=c1).map(|c| key(host.cols, c)).collect::<Option<Vec<_>>>());
+                if let Some(keys) = keys {
+                    o.insert("col_keys".to_string(), Json::from(keys));
+                }
+            }
+            Dir::Decode => {
+                let keys: Option<Vec<String>> = o.remove("col_keys").and_then(|k| serde_json::from_value(k).ok());
+                self.range_at(v, "range", false);
+                if let (Some(keys), false) = (keys, self.dead) {
+                    reconcile_columns(v, &keys, host);
+                }
+                return;
+            }
+        }
+        self.range_at(v, "range", false);
+    }
+
+    /// The entry of an object list; `false` when it has no place left (reading only).
+    pub fn entry(&mut self, field: &str, v: &mut Json) -> bool {
+        self.dead = false;
+        match field {
+            "cond_formats" => {
+                self.ranges(v, "ranges");
+                if let Some(r) = v.get_mut("rule") {
+                    self.rule(r);
+                }
+            }
+            "validations" => {
+                self.ranges(v, "ranges");
+                self.texts(v, &["f1", "f2"]);
+            }
+            "tables" => self.table(v),
+            "charts" => {
+                self.anchor(v);
+                let coded = self.dir == Dir::Decode && v.get("source").and_then(Json::as_str).is_some_and(|s| s.starts_with(MARK));
+                self.texts(v, &["source"]);
+                if coded && v.get("source").and_then(Json::as_str).is_some_and(broken) {
+                    v["source"] = Json::Null;
+                }
+                if let Some(Json::Array(series)) = v.get_mut("series") {
+                    for s in series {
+                        self.texts(s, &["values", "categories", "bubble_sizes"]);
+                        if let Some(n) = Self::field(s, "name")
+                            && n.as_str().is_some_and(|t| t.starts_with('=') || t.contains('!') || t.starts_with(MARK))
+                        {
+                            self.text(n, false);
+                        }
+                    }
+                }
+            }
+            "images" | "shapes" | "slicers" => self.anchor(v),
+            "controls" => {
+                self.anchor(v);
+                self.texts(v, &["link"]);
+            }
+            "sparklines" => {
+                self.cell_at_key(v, "cell", false);
+                self.texts(v, &["source"]);
+            }
+            "pivots" => {
+                self.cell_at_key(v, "anchor", true);
+                self.range_at(v, "last_range", true);
+                self.texts(v, &["source"]);
+            }
+            "edit_ranges" => self.ranges(v, "ranges"),
+            "merges" => {
+                self.range(v);
+                if self.dir == Dir::Decode && range_pos(v).is_some_and(|(a, b)| a == b) {
+                    self.dead = true;
+                }
+            }
+            _ => {}
+        }
+        !std::mem::take(&mut self.dead) || self.dir == Dir::Encode
+    }
+
+    /// A sheet field kept whole: `autofilter`, `print`. `false` when it has nothing left.
+    pub fn whole(&mut self, field: &str, v: &mut Json) -> bool {
+        self.dead = false;
+        match field {
+            "autofilter" => self.range_at(v, "range", false),
+            "print" => self.range_at(v, "print_area", true),
+            _ => {}
+        }
+        !std::mem::take(&mut self.dead) || self.dir == Dir::Encode
+    }
+
+    /// A defined name's definition, its scope (`scope`) as the sheet id it is written under.
+    pub fn name(&mut self, v: &mut Json) {
+        let scope = v.get("scope").and_then(Json::as_str).map(str::to_string);
+        self.host = match &scope {
+            Some(id) => self.book.sheets.iter().find(|s| s.id == id.as_str()),
+            None => None,
+        };
+        if let Some(f) = Self::field(v, "formula") {
+            self.text(f, true);
+        }
+    }
+}
+
+fn reconcile_columns(v: &mut Json, keys: &[String], host: &SheetLines<'_>) {
+    let Some(((_, c0), (_, c1))) = v.get("range").and_then(range_pos) else { return };
+    let Some(Json::Array(columns)) = v.get("columns").cloned() else { return };
+    if columns.len() != keys.len() {
+        return;
+    }
+    let mut out: Vec<Json> = Vec::new();
+    let mut named: Vec<String> = columns.iter().filter_map(|c| c.get("name")?.as_str().map(str::to_lowercase)).collect();
+    let mut n = columns.len();
+    for c in c0..=c1 {
+        let was = key(host.cols, c).and_then(|k| keys.iter().position(|x| *x == k));
+        match was {
+            Some(i) => out.push(columns[i].clone()),
+            None => {
+                let name = loop {
+                    n += 1;
+                    let name = format!("Column{n}");
+                    if !named.contains(&name.to_lowercase()) {
+                        break name;
+                    }
+                };
+                named.push(name.to_lowercase());
+                out.push(serde_json::json!({
+                    "name": name, "totals": "None", "totals_label": null, "formula": null,
+                    "unique_name": null, "query_field_id": null, "xml": null
+                }));
+            }
+        }
+    }
+    if !out.is_empty() {
+        v["columns"] = Json::Array(out);
+    }
+}
+
+pub(crate) const WHOLE: &[&str] = &["autofilter", "print"];
+
+/// The entries of the object list `field` (a JSON array) as the document holds them, and the places
+/// among them left as positions. A list that is no array comes back as it was.
+pub(crate) fn list(field: &str, v: &Json, host: &SheetLines<'_>, book: &Book<'_>) -> (Json, usize) {
+    let Json::Array(items) = v else { return (v.clone(), 0) };
+    let mut walk = Walk::new(Dir::Encode, Some(host), book);
+    let items = items
+        .iter()
+        .map(|item| {
+            let mut item = item.clone();
+            walk.entry(field, &mut item);
+            item
+        })
+        .collect();
+    (Json::Array(items), walk.kept)
+}
+
+/// The old and new entries of the list `field` as the document should hold them after an edit
+/// that moved lines. An entry the document's own text already yields under the new lines (its
+/// ranges follow them by id) is left as written; one whose ranges are all gone stays, unseen, so
+/// that it returns with its lines.
+pub(crate) fn list_after(field: &str, (old, new): (&Json, &Json), held: &[Json], (old_host, old_book): (&SheetLines<'_>, &Book<'_>), (host, book): (&SheetLines<'_>, &Book<'_>)) -> (Json, Json, Vec<usize>) {
+    let (mut old_enc, _) = list(field, old, old_host, old_book);
+    if let Json::Array(items) = &mut old_enc
+        && held.len() == items.len()
+    {
+        items.clone_from_slice(held);
+    }
+    let (Json::Array(was), Json::Array(items)) = (&old_enc, new) else { return (old_enc, list(field, new, host, book).0, Vec::new()) };
+    let read: Vec<Option<Json>> = was
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            Walk::new(Dir::Decode, Some(host), book).entry(field, &mut e).then_some(e)
+        })
+        .collect();
+    let mut used = vec![false; was.len()];
+    let mut out: Vec<(Option<usize>, Json, bool)> = Vec::with_capacity(items.len());
+    for item in items {
+        match (0..was.len()).find(|j| !used[*j] && read[*j].as_ref() == Some(item)) {
+            Some(j) => {
+                used[j] = true;
+                out.push((Some(j), was[j].clone(), false));
+            }
+            None => {
+                let mut e = item.clone();
+                Walk::new(Dir::Encode, Some(host), book).entry(field, &mut e);
+                out.push((None, e, false));
+            }
+        }
+    }
+    for j in (0..was.len()).filter(|j| !used[*j] && read[*j].is_none()) {
+        let at = out.iter().rposition(|(k, ..)| k.is_some_and(|k| k < j)).map_or(0, |p| p + 1);
+        out.insert(at, (Some(j), was[j].clone(), true));
+    }
+    let hidden = out.iter().enumerate().filter(|(_, o)| o.2).map(|(i, _)| i).collect();
+    (old_enc, Json::Array(out.into_iter().map(|(_, e, _)| e).collect()), hidden)
+}

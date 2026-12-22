@@ -37,8 +37,9 @@ use loro::{LoroDoc, LoroError, LoroMap, LoroValue, ValueOrContainer};
 use serde_json::{Map, Value as Json};
 
 use crate::fields::{Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
-use crate::formula::SheetLines;
+use crate::formula::{Book, SheetLines};
 use crate::media::Media;
+use crate::ranges::{self, Dir, Walk};
 use crate::replica::lock;
 use crate::schema;
 use crate::undo::{Journal, raw_string, untag};
@@ -47,6 +48,8 @@ use crate::undo::{Journal, raw_string, untag};
 pub(crate) struct Entry {
     pub key: String,
     pub z: f64,
+    /// The entry as the document holds it, ids and all (lists only).
+    pub enc: Json,
 }
 
 pub(crate) type ListKeys = HashMap<&'static str, Vec<Entry>>;
@@ -57,6 +60,7 @@ pub(crate) struct Blocks<'a> {
     media: &'a Mutex<Media>,
     pub written: &'a mut Vec<(String, String)>,
     journal: Option<&'a mut Journal>,
+    codec: Option<(Option<&'a SheetLines<'a>>, &'a Book<'a>)>,
 }
 
 impl<'a> Blocks<'a> {
@@ -67,7 +71,30 @@ impl<'a> Blocks<'a> {
         written: &'a mut Vec<(String, String)>,
         journal: Option<&'a mut Journal>,
     ) -> Blocks<'a> {
-        Blocks { map: doc.get_map(&*root), root, media, written, journal }
+        Blocks { map: doc.get_map(&*root), root, media, written, journal, codec: None }
+    }
+
+    /// Writes the ranges in a sheet's whole fields and in defined names by the ids of `book`'s lines
+    /// ([`crate::ranges`]); `host` is the sheet whose lines unqualified references are on. An object
+    /// list is encoded before it is compared with the synced copy, by [`ranges::list`].
+    pub fn coded(mut self, host: Option<&'a SheetLines<'a>>, book: &'a Book<'a>) -> Blocks<'a> {
+        self.codec = Some((host, book));
+        self
+    }
+
+    fn encoded(&self, field: &str, v: &Json) -> Json {
+        let Some((host, book)) = self.codec.filter(|_| field == NAMES_FIELD) else { return v.clone() };
+        let mut v = v.clone();
+        Walk::new(Dir::Encode, host, book).name(&mut v);
+        v
+    }
+
+    /// A sheet field kept whole, as the document holds it.
+    pub fn whole(&self, field: &str, v: &Json) -> Json {
+        let Some((host, book)) = self.codec.filter(|_| ranges::WHOLE.contains(&field)) else { return v.clone() };
+        let mut v = v.clone();
+        Walk::new(Dir::Encode, host, book).whole(field, &mut v);
+        v
     }
 
     pub fn put(&mut self, key: &str, text: Option<String>) -> Result<(), LoroError> {
@@ -91,7 +118,7 @@ impl<'a> Blocks<'a> {
     }
 
     fn block(&self, field: &str, z: f64, v: &Json) -> String {
-        Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.doc_form(field, v))])).to_string()
+        Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.doc_form(field, &self.encoded(field, v)))])).to_string()
     }
 
     fn doc_form(&self, field: &str, v: &Json) -> Json {
@@ -114,18 +141,26 @@ fn read_block(text: &str) -> Option<(f64, Json)> {
     Some((z, block.remove("v")?))
 }
 
-fn sorted(mut found: Vec<(f64, String, Json)>) -> (Vec<Json>, Vec<Entry>) {
+fn sorted(mut found: Vec<(f64, String, Json, Json)>) -> (Vec<Json>, Vec<Entry>) {
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    found.into_iter().map(|(z, key, v)| (v, Entry { key, z })).unzip()
+    found.into_iter().map(|(z, key, v, enc)| (v, Entry { key, z, enc })).unzip()
 }
 
-pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fields, ListKeys) {
-    let mut found: HashMap<&'static str, Vec<(f64, String, Json)>> = HashMap::new();
+pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>, book: &Book<'_>) -> (Fields, ListKeys, usize) {
+    let mut found: HashMap<&'static str, Vec<(f64, String, Json, Json)>> = HashMap::new();
     let mut media = lock(media);
+    let id = host.id;
+    let mut kept = 0;
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        if let Some((z, v)) = read_block(untag(&text)) {
-            found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v)));
+        if let Some((z, mut v)) = read_block(untag(&text)) {
+            let enc = media.resolved((id, field), v.clone());
+            let mut walk = Walk::new(Dir::Decode, Some(host), book);
+            let alive = walk.entry(field, &mut v);
+            kept += walk.kept;
+            if alive {
+                found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v), enc));
+            }
         }
     });
     let mut fields = Fields::new();
@@ -135,7 +170,7 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fiel
         fields.insert(field.to_string(), Json::Array(values));
         keys.insert(field, entries);
     }
-    (fields, keys)
+    (fields, keys, kept)
 }
 
 pub(crate) fn restate(w: &mut Blocks<'_>, field: &str, key: &str, (z, v): (f64, &Json), was: &str) -> Result<(), LoroError> {
@@ -179,7 +214,7 @@ pub(crate) fn write_list(
             let block = w.block(field, z, v);
             w.put(&format!("{field}/{key}"), Some(block))?;
         }
-        out.push(Entry { key, z });
+        out.push(Entry { key, z, enc: v.clone() });
     }
     let kept: HashSet<usize> = assigned.iter().flatten().copied().collect();
     for (i, e) in keys.iter().enumerate() {
@@ -188,6 +223,15 @@ pub(crate) fn write_list(
         }
     }
     Ok(out)
+}
+
+/// An entry without its `priority`, which changes for every entry when one is put in front.
+fn bare(v: &Json) -> Json {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("priority");
+    }
+    v
 }
 
 fn id_of(v: &Json) -> Option<String> {
@@ -211,7 +255,8 @@ fn matched(old: &[Json], new: &[Json]) -> Vec<Option<usize>> {
     }
     let a: Vec<usize> = (0..old.len()).filter(|i| !used[*i] && id_of(&old[*i]).is_none()).collect();
     let b: Vec<usize> = (0..new.len()).filter(|j| assigned[*j].is_none() && id_of(&new[*j]).is_none()).collect();
-    let pairs = common(&a, &b, |x, y| old[x] == new[y]);
+    let (bare_old, bare_new): (Vec<Json>, Vec<Json>) = (old.iter().map(bare).collect(), new.iter().map(bare).collect());
+    let pairs = common(&a, &b, |x, y| bare_old[x] == bare_new[y]);
     let mut anchors = pairs.clone();
     anchors.push((a.len(), b.len()));
     let mut prev = (0, 0);
@@ -424,7 +469,7 @@ pub(crate) fn write_names(
             let block = w.block(NAMES_FIELD, z, &v);
             w.put(&key, Some(block))?;
         }
-        out.push(Entry { key, z });
+        out.push(Entry { key, z, enc: Json::Null });
     }
     let live: HashSet<&str> = out.iter().map(|e| e.key.as_str()).collect();
     for e in keys {
@@ -435,11 +480,12 @@ pub(crate) fn write_names(
     Ok(out)
 }
 
-pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, Vec<Entry>) {
-    let mut found: Vec<(f64, String, Json)> = Vec::new();
+pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String], book: &Book<'_>) -> (Option<Json>, Vec<Entry>) {
+    let mut found: Vec<(f64, String, Json, Json)> = Vec::new();
     doc.get_map(schema::NAMES).for_each(|key, value| {
         let ValueOrContainer::Value(LoroValue::String(text)) = value else { return };
         let Some((z, mut v)) = read_block(untag(&text)) else { return };
+        Walk::new(Dir::Decode, None, book).name(&mut v);
         if let Some(slot) = v.get_mut("scope") {
             match slot.as_str().map(|id| sheet_ids.iter().position(|s| s == id)) {
                 Some(Some(i)) => *slot = Json::from(i),
@@ -447,7 +493,7 @@ pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, 
                 None => *slot = Json::Null,
             }
         }
-        found.push((z, key.to_string(), v));
+        found.push((z, key.to_string(), v, Json::Null));
     });
     let (values, entries) = sorted(found);
     ((!values.is_empty()).then_some(Json::Array(values)), entries)

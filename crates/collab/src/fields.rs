@@ -56,7 +56,7 @@ pub(crate) const SHEET_REST: &[&str] = &[
 ];
 
 pub(crate) const SHEET_LISTS: &[&str] =
-    &["cond_formats", "validations", "tables", "charts", "images", "shapes", "sparklines", "slicers", "controls", "pivots", "edit_ranges"];
+    &["merges", "cond_formats", "validations", "tables", "charts", "images", "shapes", "sparklines", "slicers", "controls", "pivots", "edit_ranges"];
 
 pub(crate) const SHEET_ATTACHED: &[&str] = &["cell_pictures", "comments", "hyperlinks"];
 

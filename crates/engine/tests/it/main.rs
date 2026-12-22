@@ -11,6 +11,7 @@ mod chart_workbook_names;
 mod collab_converge;
 mod collab_follow;
 mod collab_objects;
+mod collab_ranges;
 mod collab_room;
 mod collab_structure;
 mod collab_undo;

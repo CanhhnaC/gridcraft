@@ -293,14 +293,16 @@ fn a_row_height_set_at_once_stays_with_its_row() {
 }
 
 #[test]
-fn a_merge_made_while_rows_go_in_keeps_the_place_it_was_written_at() {
+fn a_merge_made_while_rows_go_in_follows_its_rows() {
     let mut p = room(2);
     p[1].run("home.mergeCenter", json!({"range": "A5:B5"})).unwrap();
     p[0].run("home.insertRows", json!({"rows": "2"})).unwrap();
     exchange(&mut p);
     same(&p);
-    let merge = RangeRef::parse("A5:B5").expect("a range");
-    assert!(p.iter().all(|q| q.wb().sheets[0].merges.contains(&merge)));
+    let merge = RangeRef::parse("A6:B6").expect("a range");
+    for q in &p {
+        assert_eq!(q.wb().sheets[0].merges, vec![merge]);
+    }
 }
 
 #[test]

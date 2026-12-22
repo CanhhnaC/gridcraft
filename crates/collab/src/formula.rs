@@ -143,11 +143,11 @@ pub(crate) fn encode(text: &str, expr: Option<&Expr>, host: &SheetLines<'_>, boo
     Some(out)
 }
 
-fn slot(axis: &Axis, key: &str) -> Option<(u64, bool)> {
+pub(crate) fn slot(axis: &Axis, key: &str) -> Option<(u64, bool)> {
     axis.slot(&Line::parse(key)?)
 }
 
-fn span(axis: &Axis, lo: &str, hi: &str, max: u32) -> Option<(u32, u32)> {
+pub(crate) fn span(axis: &Axis, lo: &str, hi: &str, max: u32) -> Option<(u32, u32)> {
     let (lo_before, _) = slot(axis, lo)?;
     let (hi_before, hi_shows) = slot(axis, hi)?;
     let last = if hi_shows { hi_before } else { hi_before.checked_sub(1)? };
@@ -157,7 +157,7 @@ fn span(axis: &Axis, lo: &str, hi: &str, max: u32) -> Option<(u32, u32)> {
     Some((lo_before as u32, last.min(u64::from(max) - 1) as u32))
 }
 
-fn index(axis: &Axis, key: &str) -> Option<u32> {
+pub(crate) fn index(axis: &Axis, key: &str) -> Option<u32> {
     axis.index_of(&Line::parse(key)?)
 }
 

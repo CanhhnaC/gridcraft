@@ -147,7 +147,7 @@ impl Tracker {
         out
     }
 
-    pub fn notices(&mut self, doc: &LoroDoc, changed: &[(String, String)]) -> BTreeSet<Notice> {
+    pub fn notices(&mut self, doc: &LoroDoc, changed: &[(String, String)], drifts: impl Fn(&str) -> bool) -> BTreeSet<Notice> {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();
         for (root, key) in changed {
@@ -178,7 +178,7 @@ impl Tracker {
             }
             let id = a.last;
             let off = |recent: &HashMap<String, VecDeque<ID>>, sheet: &str| recent.get(sheet).is_some_and(|q| q.iter().any(|o| at_once(doc, id, *o)));
-            if lines.iter().any(|s| off(&self.placed, s)) || placed.iter().any(|s| off(&self.lines, s)) {
+            if lines.iter().any(|s| drifts(s) && off(&self.placed, s)) || placed.iter().any(|s| drifts(s) && off(&self.lines, s)) {
                 out.insert(Notice::RangesMayBeOff);
             }
             for s in lines {
