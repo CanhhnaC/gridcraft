@@ -87,6 +87,51 @@ fn what_the_room_leaves_out_is_said() {
 }
 
 #[test]
+fn a_chart_sheet_goes_through_the_room_and_only_what_stays_behind_is_said() {
+    use gridcraft_engine::model::preserved::{Preserved, PreservedPart, PreservedRel, PreservedSheet};
+    let office = |kind: &str| format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}");
+    let mut wb = Workbook::new();
+    let mut kept = Preserved {
+        sheets: vec![PreservedSheet { name: "Chart1".into(), before: 1, rel_id: "chart1".into(), sheet_id: 2, ..Default::default() }],
+        rels: vec![PreservedRel {
+            id: "chart1".into(),
+            rel_type: office("chartsheet"),
+            target: "xl/chartsheets/sheet1.xml".into(),
+            external: false,
+        }],
+        parts: vec![PreservedPart {
+            name: "xl/chartsheets/sheet1.xml".into(),
+            content_type: "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml".into(),
+            data: Arc::from(&br#"<chartsheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"/></sheetViews></chartsheet>"#[..]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    wb.preserved = Some(Arc::new(kept.clone()));
+    let room = import(&xlsx(&wb), &Limits::default()).unwrap();
+    assert_eq!(room.left_out, Vec::<String>::new());
+    let back = read(&export(&room.snapshot, &room.media, &Limits::default()).unwrap());
+    let names: Vec<_> = back.preserved.iter().flat_map(|p| &p.sheets).map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Chart1"]);
+
+    kept.package_rels.push(PreservedRel {
+        id: "custom1".into(),
+        rel_type: office("customXml"),
+        target: "customXml/item1.xml".into(),
+        external: false,
+    });
+    kept.parts.push(PreservedPart {
+        name: "customXml/item1.xml".into(),
+        content_type: "application/xml".into(),
+        data: Arc::from(&b"<note/>"[..]),
+        ..Default::default()
+    });
+    wb.preserved = Some(Arc::new(kept));
+    let room = import(&xlsx(&wb), &Limits::default()).unwrap();
+    assert_eq!(room.left_out.len(), 1, "{:?}", room.left_out);
+}
+
+#[test]
 fn something_that_is_not_a_workbook_is_refused() {
     assert!(matches!(import(b"not a workbook at all", &Limits::default()), Err(Error::UnknownFormat)));
     assert!(matches!(export(b"not a snapshot", &[], &Limits::default()), Err(Error::Room(_))));

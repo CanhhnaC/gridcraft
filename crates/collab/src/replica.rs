@@ -2105,13 +2105,15 @@ fn read_sheet(
     (sheet, fragile, keys, kept)
 }
 
-/// Whether `p` holds file content a room leaves out: all of it but the chart sheets and the
+/// Whether `p` holds file content a room leaves out: all of it but the chart sheets it can hold and the
 /// `fileVersion` element, which the room keeps, and the original parts of embedded charts, which
 /// [`chart_details_left_out`] judges.
 fn kept_for_the_file(p: Option<&Arc<Preserved>>) -> bool {
     p.is_some_and(|p| {
-        let elements = p.elements.iter().filter(|e| e.slot != "fileVersion").cloned().collect();
-        !Preserved { sheets: Vec::new(), charts: Vec::new(), elements, ..(**p).clone() }.is_empty()
+        let mut rest = p.without_native_chart_sheets();
+        rest.elements.retain(|e| e.slot != "fileVersion");
+        rest.charts.clear();
+        !rest.is_empty()
     })
 }
 

@@ -402,6 +402,18 @@ impl Preserved {
             })
             .collect()
     }
+
+    /// What is left of this once the chart sheets the native format keeps are taken out, with the
+    /// parts only they use. A chart sheet the native format omits stays.
+    pub fn without_native_chart_sheets(&self) -> Preserved {
+        let (kept, omitted) = select(self, MAX_PRESERVED_BYTES);
+        let rels: HashSet<&str> = kept.rels.iter().map(|r| r.id.as_str()).collect();
+        let parts: HashSet<&str> = kept.parts.iter().map(|p| p.name.as_str()).collect();
+        let mut rest = Preserved { sheets: omitted.into_iter().cloned().collect(), ..self.clone() };
+        rest.rels.retain(|r| !rels.contains(r.id.as_str()));
+        rest.parts.retain(|p| !parts.contains(p.name.as_str()));
+        rest
+    }
 }
 
 pub(crate) fn is_empty(preserved: &Option<Arc<Preserved>>) -> bool {
