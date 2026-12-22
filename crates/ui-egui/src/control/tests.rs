@@ -1149,6 +1149,56 @@ fn a_draft_whose_sheet_is_deleted_is_dropped_with_a_message() {
     }
 }
 
+fn co_edited(app: &mut SheetApp) -> (gridcraft_engine::Session, gridcraft_engine::collab::Link) {
+    let mine = gridcraft_engine::collab::Link::new();
+    app.session.collab_seed(mine.clone()).expect("seed");
+    let theirs = gridcraft_engine::collab::Link::new();
+    theirs.import(&mine.snapshot().expect("a snapshot")).expect("join");
+    let mut other = gridcraft_engine::Session::new();
+    other.collab_join(theirs.clone(), "Room").expect("join");
+    (other, theirs)
+}
+
+fn arrives(app: &mut SheetApp, (other, theirs): &mut (gridcraft_engine::Session, gridcraft_engine::collab::Link), command: &str, params: Json) {
+    other.execute(command, params).expect(command);
+    let doc = app.session.active().expect("a workbook").uid;
+    app.session.collab_import(doc, &theirs.take_local().expect("an update")).expect("import");
+    app.follow_open_draft();
+}
+
+fn cell_text(app: &SheetApp, a1: &str) -> Option<String> {
+    let at = gridcraft_engine::core::CellRef::parse(a1)?;
+    app.session.active()?.wb.sheet(0)?.cell(at).map(|c| c.input_text())
+}
+
+#[test]
+fn an_open_draft_moves_with_rows_someone_else_inserts_above_it() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    let mut room = co_edited(&mut app);
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "B5"}));
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "42"}));
+    arrives(&mut app, &mut room, "home.insertRows", json!({"rows": "2:3"}));
+    assert_eq!(app.editor.as_ref().map(|e| e.cell.a1()), Some("B7".to_string()));
+    call(&mut app, &ctx, "ui.edit.commit", json!({"move": "none"}));
+    assert_eq!(cell_text(&app, "B7").as_deref(), Some("42"), "the entry lands in the cell it was typed in");
+    assert_eq!(cell_text(&app, "B5"), None);
+}
+
+#[test]
+fn an_open_draft_whose_row_someone_else_deletes_is_dropped_with_a_message() {
+    let mut app = test_app();
+    let ctx = egui::Context::default();
+    let mut room = co_edited(&mut app);
+    execute(&mut app, &ctx, "selection.set", json!({"cell": "B5"}));
+    call(&mut app, &ctx, "ui.edit.begin", json!({"text": "42"}));
+    arrives(&mut app, &mut room, "home.deleteRows", json!({"rows": "4:6"}));
+    assert!(app.editor.is_none(), "the draft is dropped");
+    assert_eq!(app.session.mode, gridcraft_engine::Mode::Ready);
+    assert_eq!(app.message.as_ref().map(|m| m.1.as_str()), Some(crate::app::DRAFT_CELL_GONE));
+    assert_eq!(cell_text(&app, "B4"), None, "nothing lands in the row that took its place");
+}
+
 #[test]
 fn an_open_draft_follows_its_sheet_when_a_sheet_is_inserted_before_it() {
     for python in [false, true] {

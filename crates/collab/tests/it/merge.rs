@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use gridcraft_collab::loro::LoroValue;
 use gridcraft_core::{CellRef, Value};
+use gridcraft_formula::adjust;
 use gridcraft_model::{Cell, Formula, LineInfo, Sheet, Style, Workbook};
 
 use crate::peer::Peer;
@@ -70,11 +71,14 @@ fn edit(rng: &mut Rng, wb: &mut Workbook) {
         8 => {
             let name = NAMES[rng.below(NAMES.len())];
             if wb.check_sheet_name(name, Some(si)).is_ok() {
-                Arc::make_mut(&mut wb.sheets[si]).name = name.to_string();
+                let old = std::mem::replace(&mut Arc::make_mut(&mut wb.sheets[si]).name, name.to_string());
+                wb.rewrite_references(&|_, e| adjust::rename_sheet(e, &old, name));
             }
         }
         9 if wb.sheets.len() > 1 => {
-            wb.sheets.remove(si);
+            let order: Vec<String> = wb.sheets.iter().map(|s| s.name.clone()).collect();
+            let gone = wb.sheets.remove(si);
+            wb.rewrite_references(&|_, e| adjust::delete_sheet(e, &gone.name, &order));
             wb.set_active_sheet(0);
         }
         10 => {

@@ -1,8 +1,10 @@
 //! Three sessions co-edit one workbook (a new one, or on every fourth seed a sample with tables,
 //! charts and names) with the engine's own commands (cell entry and formulas,
 //! clearing, copy and paste, fills, formats, merges, sorts, sheets added, renamed, moved, copied
-//! and deleted, undo groups ended and rolled back, refused Undo and row inserts, a command that
-//! panics) while updates arrive late, out of order and twice. The main check runs after every
+//! and deleted, rows and columns inserted and deleted anywhere, charts, shapes, tables, rules,
+//! validations, names, comments and links added, moved and deleted, undo groups ended and rolled back,
+//! undo and redo of a session's own steps, a command that panics, one that panics after inserting rows) while updates
+//! arrive late, out of order and twice. The main check runs after every
 //! flush and apply; once everything has arrived, every model and every document is equal. On odd
 //! seeds, which write no volatile formula, every session's formulas also hold the same results,
 //! the ones a full recalculation gives.
@@ -15,7 +17,6 @@ use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use gridcraft_engine::collab::loro::LoroValue;
-use gridcraft_engine::collab::{STRUCTURE_OFF, UNDO_OFF};
 use gridcraft_engine::core::{CellRef, Value};
 use gridcraft_engine::model::Workbook;
 use serde_json::{Value as Json, json};
@@ -24,12 +25,16 @@ use crate::collab_room::Peer;
 
 /// SplitMix64. With `volatile` the formulas it writes may be volatile: their results, and those of
 /// every formula reading them, legitimately differ between sessions.
-struct Rng {
+pub(crate) struct Rng {
     state: u64,
     volatile: bool,
 }
 
 impl Rng {
+    pub(crate) fn seeded(seed: u64) -> Rng {
+        Rng { state: seed.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0xC0_11AB, volatile: false }
+    }
+
     fn next(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -38,7 +43,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         if n == 0 { 0 } else { (self.next() % n as u64) as usize }
     }
 
@@ -47,7 +52,7 @@ impl Rng {
     }
 }
 
-fn env(name: &str) -> Option<u64> {
+pub(crate) fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 
@@ -77,14 +82,74 @@ fn input(rng: &mut Rng) -> String {
     }
 }
 
+fn lines(rng: &mut Rng, rows: bool) -> Json {
+    let count = 1 + rng.below(3);
+    if rows {
+        let first = [1, 2, 3, 4, 5, 99, 100, 101, 230][rng.below(9)];
+        json!({"rows": format!("{first}:{}", first + count - 1)})
+    } else {
+        let first = rng.below(5);
+        let col = |i: usize| ["A", "B", "C", "D", "E", "F", "G"][i];
+        json!({"cols": format!("{}:{}", col(first), col(first + count - 1))})
+    }
+}
+
 fn sheet(rng: &mut Rng, wb: &Workbook) -> Json {
     json!(rng.below(wb.sheets.len()))
 }
 
-fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
+fn objects(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
+    let active = wb.active();
+    let shape = active.and_then(|s| s.shapes.get(rng.below(s.shapes.len().max(1)))).map(|o| o.id);
+    let chart = active.and_then(|s| s.charts.get(rng.below(s.charts.len().max(1)))).map(|o| o.id);
+    let scope = match rng.below(3) {
+        0 => active.map_or("Workbook".to_string(), |s| s.name.clone()),
+        _ => "Workbook".to_string(),
+    };
+    match rng.below(14) {
+        0 => vec![("insert.chart", json!({"range": range(rng), "at": cell(rng), "type": rng.pick(&["column", "line"])}))],
+        1 => vec![("insert.shape", json!({"kind": "rectangle", "at": cell(rng), "width": 72, "height": 24, "text": rng.pick(&["a", "b"])}))],
+        2 => vec![("insert.table", json!({"range": range(rng), "header": true}))],
+        3 => vec![(
+            "home.conditionalFormat",
+            json!({"range": range(rng), "rule": {"type": "cellIs", "operator": "greater", "value": format!("{}", rng.below(9)), "preset": "lightRedFill"}}),
+        )],
+        4 => vec![("data.validation", json!({"range": range(rng), "type": "whole", "operator": "greater", "formula1": format!("{}", rng.below(9))}))],
+        5 => vec![("data.validation", json!({"range": range(rng), "clear": true}))],
+        6 => vec![(
+            "formulas.defineName",
+            json!({"name": rng.pick(&["Rate", "Top", "rate"]), "refersTo": format!("=Sheet1!$A$1+{}", rng.below(9)), "scope": scope}),
+        )],
+        7 => match wb.names.get(rng.below(wb.names.len().max(1))) {
+            Some(n) => {
+                let scope = n.scope.and_then(|i| wb.sheets.get(i)).map_or("Workbook".to_string(), |s| s.name.clone());
+                vec![("formulas.deleteName", json!({"name": n.name, "scope": scope}))]
+            }
+            None => vec![("formulas.deleteName", json!({"name": "Rate"}))],
+        },
+        8 => vec![("review.newComment", json!({"cell": cell(rng), "text": rng.pick(&["check", "ok"]), "author": "Ann"}))],
+        9 => vec![("review.deleteComment", json!({"cell": cell(rng)}))],
+        10 => vec![("insert.link", json!({"cell": cell(rng), "target": rng.pick(&["https://example.org/a", "Sheet1!B9"])}))],
+        11 => match shape {
+            Some(id) => vec![("object.move", json!({"kind": "shape", "id": id, "at": cell(rng)}))],
+            None => vec![("arrange.bringForward", json!({"kind": "shape", "id": 1, "toFront": true}))],
+        },
+        12 => match shape {
+            Some(id) => vec![("arrange.bringForward", json!({"kind": "shape", "id": id, "toFront": true}))],
+            None => vec![("chart.delete", json!({}))],
+        },
+        _ => match chart {
+            Some(id) => vec![("object.delete", json!({"kind": "chart", "id": id}))],
+            None => vec![("object.delete", json!({"kind": "shape", "id": shape.unwrap_or(0)}))],
+        },
+    }
+}
+
+pub(crate) fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
     let names = ["Plan", "Data", "plan", "Q1", "Sheet1"];
     match rng.below(100) {
-        0..=29 => vec![("cell.set", json!({"cell": cell(rng), "input": input(rng)}))],
+        0..=21 => vec![("cell.set", json!({"cell": cell(rng), "input": input(rng)}))],
+        22..=29 => objects(rng, wb),
         30..=34 => vec![("range.setValues", json!({"range": cell(rng), "values": [[input(rng), input(rng)], [input(rng), 7]]}))],
         35..=38 => vec![("edit.clearContents", json!({"range": range(rng)}))],
         39 | 40 => vec![("edit.clearAll", json!({"range": range(rng)}))],
@@ -102,11 +167,15 @@ fn commands(rng: &mut Rng, wb: &Workbook) -> Vec<(&'static str, Json)> {
         72 | 73 => vec![("home.deleteSheet", json!({"sheet": sheet(rng, wb)}))],
         74..=78 => vec![("sheet.activate", json!({"sheet": sheet(rng, wb)}))],
         79..=82 => vec![("selection.set", json!({"range": range(rng)}))],
-        83..=85 => vec![(rng.pick(&["edit.undo", "edit.redo"]), json!({}))],
-        86 | 87 => vec![(rng.pick(&["home.insertRows", "home.deleteRows"]), json!({"rows": "2"}))],
+        83 | 84 => vec![(rng.pick(&["edit.undo", "edit.redo"]), json!({}))],
+        85 => vec![("edit.undo", json!({})), ("edit.redo", json!({}))],
+        86 => vec![(rng.pick(&["home.insertRows", "home.deleteRows"]), lines(rng, true))],
+        87 => vec![(rng.pick(&["home.insertColumns", "home.deleteColumns"]), lines(rng, false))],
         88 | 89 => vec![("home.insertCells", json!({"range": range(rng), "shift": rng.pick(&["down", "right"])}))],
         90 | 91 => vec![("home.deleteCells", json!({"range": range(rng), "shift": rng.pick(&["up", "left"])}))],
         92 => vec![("test.collabConvergePanic", json!({}))],
+        93 => vec![("test.collabInsertThenPanic", json!({}))],
+        94 | 95 => vec![(rng.pick(&["home.insertRows", "home.deleteRows"]), lines(rng, true))],
         _ => vec![("cell.set", json!({"cell": cell(rng), "input": input(rng), "sheet": sheet(rng, wb)}))],
     }
 }
@@ -125,9 +194,7 @@ fn run(peer: &mut Peer, id: &'static str, params: Json) {
         if r.is_ok() { e.0 += 1 } else { e.1 += 1 }
     });
     match r {
-        Err(e) if id == "edit.undo" || id == "edit.redo" => assert!(e.contains(UNDO_OFF) || in_group, "{id}: {e}"),
-        Err(e) if id == "home.insertRows" || id == "home.deleteRows" => assert!(e.contains(STRUCTURE_OFF), "{id}: {e}"),
-        Ok(_) if matches!(id, "edit.undo" | "edit.redo" | "home.insertRows" | "home.deleteRows") => panic!("{id} ran while co-editing"),
+        Err(e) if id == "edit.undo" || id == "edit.redo" => assert!(e.contains("nothing to") || in_group, "{id}: {e}"),
         _ => {}
     }
 }
@@ -263,6 +330,10 @@ fn three_sessions_converge() {
         let d = s.doc_mut()?;
         std::sync::Arc::make_mut(&mut d.wb).sheet_mut(0).unwrap().set_value(CellRef::new(2, 2), Value::Number(-1.0));
         panic!("half done");
+    });
+    gridcraft_engine::register_test_command("test.collabInsertThenPanic", |s, _| {
+        s.execute("home.insertRows", json!({"rows": "2:3"}))?;
+        panic!("after a nested insert");
     });
     let steps = env("GRIDCRAFT_COLLAB_STEPS").map_or(60, |s| s as usize);
     let seeds: Vec<u64> = match env("GRIDCRAFT_COLLAB_SEED") {

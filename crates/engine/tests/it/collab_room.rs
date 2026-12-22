@@ -1,11 +1,27 @@
 //! Sessions co-editing one workbook through their replicas, with the main check on: after every
 //! flush and every apply, each session's model equals a model read fresh from its document.
 
-use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY, STRUCTURE_OFF, UNDO_OFF};
-use gridcraft_engine::core::{CellRef, Value};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gridcraft_engine::collab::{Link, Mode, Presence, READ_ONLY};
+use gridcraft_engine::core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_engine::model::Workbook;
 use gridcraft_engine::{Session, UiRequest};
 use serde_json::{Value as Json, json};
+
+thread_local! {
+    static MEDIA: RefCell<HashMap<String, Arc<Vec<u8>>>> = RefCell::new(HashMap::new());
+}
+
+fn fetch_media(link: &Link) {
+    MEDIA.with(|m| {
+        for (hash, bytes) in m.borrow().iter() {
+            assert!(link.put_media(hash, bytes.to_vec()), "bytes for their hash");
+        }
+    });
+}
 
 pub struct Peer {
     pub s: Session,
@@ -38,6 +54,7 @@ impl Peer {
         s.collab_verify = true;
         let link = Link::new();
         link.import(snapshot).expect("snapshot");
+        fetch_media(&link);
         let i = s.collab_join(link.clone(), "Room").expect("join");
         let doc = s.documents()[i].uid;
         let peer = Peer { s, doc, link };
@@ -56,14 +73,18 @@ impl Peer {
     }
 
     pub fn take(&self) -> Option<Vec<u8>> {
+        let media = self.link.take_media();
+        MEDIA.with(|m| m.borrow_mut().extend(media));
         self.link.take_local()
     }
 
     pub fn receive(&mut self, bytes: &[u8]) {
         self.s.collab_sync();
+        fetch_media(&self.link);
         let own = self.own_ops();
         self.s.collab_import(self.doc, bytes).expect("import");
-        assert_eq!(self.own_ops(), own, "an apply wrote to the document");
+        let mends = !self.link.doc().get_map("undone").is_empty();
+        assert!(mends || self.own_ops() == own, "an apply wrote to the document");
         self.check("receive");
     }
 
@@ -74,6 +95,12 @@ impl Peer {
     pub fn check(&self, at: &str) {
         let v = &self.s.collab_violations;
         assert!(v.is_empty(), "{at}: the main check failed: {v:?}");
+        for d in self.s.documents() {
+            for sel in std::iter::once(&d.selection).chain(&d.sheet_selections) {
+                let fits = |r: &RangeRef| r.start.row <= r.end.row && r.start.col <= r.end.col && r.end.row < MAX_ROWS && r.end.col < MAX_COLS;
+                assert!(sel.ranges.iter().all(fits) && sel.current().contains(sel.active), "{at}: selection {sel:?}");
+            }
+        }
     }
 
     pub fn wb(&self) -> &Workbook {
@@ -95,6 +122,20 @@ pub fn exchange(peers: &mut [Peer]) {
             }
         }
     }
+}
+
+pub fn settle(peers: &mut [Peer]) {
+    for _ in 0..8 {
+        for p in peers.iter_mut() {
+            p.s.collab_sync();
+            p.check("sync");
+        }
+        if !peers.iter().any(|p| p.link.has_local()) {
+            return;
+        }
+        exchange(peers);
+    }
+    panic!("the room did not settle");
 }
 
 fn pair() -> (Peer, Peer) {
@@ -122,7 +163,7 @@ fn the_main_check_catches_a_model_that_left_its_document() {
     a.run("cell.set", json!({"cell": "A1", "input": "1"})).unwrap();
     let doc = a.link.doc();
     let id = doc.get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).unwrap().to_string();
-    doc.get_map(&*format!("cells:{id}:0")).insert("0,0", "n:2").unwrap();
+    doc.get_map(&*format!("cells:{id}:0:0")).insert("0,0", "n:2").unwrap();
     doc.commit();
     a.s.execute("cell.set", json!({"cell": "B1", "input": "x"})).unwrap();
     assert!(a.s.collab_violations.iter().any(|v| v.contains("(0, 0)")), "{:?}", a.s.collab_violations);
@@ -138,32 +179,16 @@ fn a_remote_change_makes_no_undo_step() {
 }
 
 #[test]
-fn undo_cannot_take_back_another_persons_edit() {
-    let (a, b) = pair();
-    let mut p = [a, b];
-    p[0].run("cell.set", json!({"cell": "A1", "input": "mine"})).unwrap();
-    p[1].run("cell.set", json!({"cell": "B1", "input": "theirs"})).unwrap();
-    exchange(&mut p);
-    let err = p[0].run("edit.undo", json!({})).unwrap_err();
-    assert!(err.contains(UNDO_OFF), "{err}");
-    assert!(p[0].run("edit.redo", json!({})).unwrap_err().contains(UNDO_OFF));
-    exchange(&mut p);
-    for peer in &p {
-        assert_eq!(peer.value(0, "A1"), Value::Text("mine".into()));
-        assert_eq!(peer.value(0, "B1"), Value::Text("theirs".into()));
-    }
-    assert!(gridcraft_engine::cmd::can_undo(&p[0].s).is_err(), "Undo shows as unavailable");
-}
-
-#[test]
-fn inserting_rows_is_refused_and_shifting_cells_is_rewritten() {
+fn inserted_rows_and_shifted_cells_reach_the_other_session() {
     let (a, b) = pair();
     let mut p = [a, b];
     p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
-    for (id, params) in [("home.insertRows", json!({"rows": "1"})), ("home.deleteColumns", json!({"cols": "A"}))] {
-        let err = p[0].run(id, params).unwrap_err();
-        assert!(err.contains(STRUCTURE_OFF), "{id}: {err}");
-    }
+    p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
+    p[0].run("home.deleteColumns", json!({"cols": "A"})).unwrap();
+    exchange(&mut p);
+    assert_eq!(p[1].value(0, "A2"), Value::Number(2.0));
+    assert_eq!(p[1].value(0, "A3"), Value::Number(4.0));
+    p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4]]})).unwrap();
     p[0].run("home.insertCells", json!({"range": "A1", "shift": "down"})).unwrap();
     exchange(&mut p);
     assert_eq!(p[1].value(0, "A2"), Value::Number(1.0));
@@ -275,6 +300,69 @@ fn seeding_tells_the_person_what_co_editors_wont_get() {
     assert_eq!(left_out, ["macros from a newer GridCraft"]);
     let told = s.take_ui_requests().into_iter().any(|r| matches!(r, UiRequest::Message(m) if m.contains("macros from a newer GridCraft")));
     assert!(told, "the person is told, not only the caller");
+    let link = Link::new();
+    link.import(&s.collab_link(s.doc().unwrap().uid).unwrap().snapshot().unwrap()).unwrap();
+    let mut joiner = Session::new();
+    joiner.collab_join(link, "Room").unwrap();
+    let told = joiner
+        .take_ui_requests()
+        .into_iter()
+        .any(|r| matches!(r, UiRequest::Message(m) if m == "This shared workbook leaves out macros from a newer GridCraft."));
+    assert!(told, "everyone who joins is told too");
+}
+
+#[test]
+fn a_kept_part_is_left_out_but_the_name_of_the_app_that_wrote_the_file_is_not() {
+    use gridcraft_engine::model::preserved::{Preserved, PreservedXml};
+    let kept = |slot: &str| {
+        let mut s = Session::new();
+        s.new_workbook();
+        let element = PreservedXml { slot: slot.into(), xml: "<x/>".into() };
+        let wb = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().wb);
+        wb.preserved = Some(Arc::new(Preserved { elements: vec![element], ..Preserved::default() }));
+        s.collab_seed(Link::new()).unwrap()
+    };
+    assert_eq!(kept("fileVersion"), Vec::<String>::new());
+    assert_eq!(kept("externalReferences"), ["parts of the file GridCraft doesn\x27t edit, kept only for saving it again"]);
+}
+
+#[test]
+fn a_chart_gridcraft_wrote_is_not_left_out_and_one_whose_file_holds_more_is() {
+    use gridcraft_engine::model::preserved::PreservedChart;
+    use gridcraft_engine::{DocState, Trust, io};
+    let seeded = |edit: fn(&mut PreservedChart)| {
+        let mut s = Session::new();
+        s.new_workbook();
+        s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["North", 120], ["South", 80]]})).unwrap();
+        s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+        s.execute("insert.chart", json!({"type": "column", "title": "Sales", "at": "D2"})).unwrap();
+        let file = io::save_bytes(&s.doc().unwrap().wb, "book.xlsx").unwrap();
+        let (mut wb, _) = io::open_bytes("book.xlsx", &file).unwrap();
+        let mut kept = (**wb.sheets[0].preserved.as_ref().expect("the chart's part is kept")).clone();
+        assert_eq!(kept.charts.len(), 1);
+        edit(&mut kept.charts[0]);
+        Arc::make_mut(&mut wb.sheets[0]).preserved = Some(Arc::new(kept));
+        let mut s = Session::new();
+        s.add_document(DocState::new(wb, None, "book".into(), Trust::FromFile));
+        s.collab_seed(Link::new()).unwrap()
+    };
+    let details = ["chart details GridCraft doesn't hold, such as fonts, point colours and axis bounds"];
+    assert_eq!(seeded(|_| {}), Vec::<String>::new());
+    assert_eq!(
+        seeded(|k| {
+            let xml = String::from_utf8(k.parts[0].data.to_vec()).unwrap();
+            k.parts[0].data = xml.replace("<c:chart>", "<c:chart><c:dispBlanksAs val=\"zero\"/>").into_bytes().into();
+        }),
+        details
+    );
+    assert_eq!(
+        seeded(|k| {
+            let mut style = k.parts[0].clone();
+            style.name = "xl/charts/style1.xml".into();
+            k.parts.push(style);
+        }),
+        details
+    );
 }
 
 #[test]
@@ -304,9 +392,9 @@ fn hostile_bytes_and_updates_never_panic_the_engine() {
         assert!(a.s.collab_import(a.doc, bytes).is_err());
     }
     let attacks: [fn(&LoroDoc, &str); 6] = [
-        |d, id| d.get_map(&*format!("cells:{id}:0")).insert("0,0", "{\"v\":{\"t\":\"Nope\"}}").map(drop).unwrap(),
-        |d, id| d.get_map(&*format!("cells:{id}:0")).insert("1,1", "=SUM(").map(drop).unwrap(),
-        |d, id| d.get_map(&*format!("cells:{id}:0")).insert_container("2,2", LoroMap::new()).map(drop).unwrap(),
+        |d, id| d.get_map(&*format!("cells:{id}:0:0")).insert("0,0", "{\"v\":{\"t\":\"Nope\"}}").map(drop).unwrap(),
+        |d, id| d.get_map(&*format!("cells:{id}:0:0")).insert("1,1", "=SUM(").map(drop).unwrap(),
+        |d, id| d.get_map(&*format!("cells:{id}:0:0")).insert_container("2,2", LoroMap::new()).map(drop).unwrap(),
         |d, id| d.get_map(&*format!("sheet:{id}")).insert("merges", "[[1]]").map(drop).unwrap(),
         |d, _| d.get_map("workbook").insert("names", "{\"oops\":1}").map(drop).unwrap(),
         |d, _| d.get_movable_list("sheets").push("ghost.9").map(drop).unwrap(),

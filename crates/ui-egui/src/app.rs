@@ -15,7 +15,7 @@ mod clipboard;
 mod commands;
 mod editing;
 #[cfg(test)]
-pub(crate) use editing::{DRAFT_CODE_HIDDEN, DRAFT_SHEET_GONE};
+pub(crate) use editing::{DRAFT_CELL_GONE, DRAFT_CODE_HIDDEN, DRAFT_SHEET_GONE};
 mod files;
 mod fonts;
 mod input;

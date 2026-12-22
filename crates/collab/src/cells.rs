@@ -8,7 +8,8 @@
 //! | `n` | a number, as Rust prints an `f64` (it reads back exactly) |
 //! | `s` | text |
 //! | `b` | `0` or `1` |
-//! | `=` | formula text as the model holds it, without `=` |
+//! | `f` | a formula with its references by id ([`crate::formula`]) |
+//! | `=` | formula text as the model holds it, without `=`, for a formula whose references stay A1 text |
 //! | `_` | nothing: an empty cell kept for its style |
 //!
 //! Any other cell (an error or array constant, a legacy or dynamic array formula, a Python cell) is
@@ -30,6 +31,8 @@ struct Wire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     f: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    i: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     a: Option<RangeRef>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     d: bool,
@@ -47,11 +50,17 @@ pub(crate) struct Decoded {
     pub py: Option<PyCode>,
 }
 
-pub(crate) fn encode(cell: &Cell, style: Option<&str>) -> String {
+pub(crate) fn encode(cell: &Cell, style: Option<&str>, ids: impl FnOnce(&Formula) -> Option<String>) -> String {
     let key = style.unwrap_or("");
     let line = |kind: char, payload: &str| format!("{kind}{key}:{payload}");
+    let by_id = cell.formula.as_deref().filter(|_| cell.py.is_none()).and_then(ids);
     match (&cell.formula, &cell.py) {
-        (Some(f), None) if f.array.is_none() && !f.dynamic => return line('=', &f.text),
+        (Some(f), None) if f.array.is_none() && !f.dynamic => {
+            return match &by_id {
+                Some(form) => line('f', form),
+                None => line('=', &f.text),
+            };
+        }
         (None, None) => match &cell.value {
             Value::Number(n) => return line('n', &format!("{n:?}")),
             Value::Text(t) => return line('s', t),
@@ -63,13 +72,36 @@ pub(crate) fn encode(cell: &Cell, style: Option<&str>) -> String {
     }
     let wire = Wire {
         v: cell.formula.is_none().then(|| cell.value.clone()),
-        f: cell.formula.as_ref().map(|f| f.text.clone()),
+        f: cell.formula.as_ref().filter(|_| by_id.is_none()).map(|f| f.text.clone()),
+        i: by_id,
         a: cell.formula.as_ref().and_then(|f| f.array),
         d: cell.formula.as_ref().is_some_and(|f| f.dynamic),
         s: style.map(str::to_string),
         p: cell.py.as_deref().cloned(),
     };
     serde_json::to_string(&wire).unwrap_or_else(|_| line('_', ""))
+}
+
+pub(crate) fn split_style(text: &str) -> Option<(String, Option<String>)> {
+    if text.starts_with('{') {
+        let mut wire: Wire = serde_json::from_str(text).ok()?;
+        let key = wire.s.take().filter(|s| !s.is_empty());
+        return Some((serde_json::to_string(&wire).ok()?, key));
+    }
+    let mut chars = text.chars();
+    let kind = chars.next()?;
+    let (style, payload) = chars.as_str().split_once(':')?;
+    Some((format!("{kind}:{payload}"), (!style.is_empty()).then(|| style.to_string())))
+}
+
+pub(crate) fn join_style(content: &str, key: Option<&str>) -> Option<String> {
+    if content.starts_with('{') {
+        let mut wire: Wire = serde_json::from_str(content).ok()?;
+        wire.s = key.map(str::to_string);
+        return serde_json::to_string(&wire).ok();
+    }
+    let kind = content.chars().next()?;
+    Some(format!("{kind}{}{}", key.unwrap_or(""), &content[kind.len_utf8()..]))
 }
 
 /// The formula as a saved workbook gives it: the text as written, its tree parsed again.
@@ -79,14 +111,20 @@ fn formula(text: String, array: Option<RangeRef>, dynamic: bool) -> Formula {
 }
 
 /// `None` for anything this schema doesn't write: a damaged or hostile value is dropped.
-pub(crate) fn decode(text: &str) -> Option<Decoded> {
+pub(crate) fn decode(text: &str, mut a1: impl FnMut(&str) -> Option<String>) -> Option<Decoded> {
     if text.starts_with('{') {
         let wire: Wire = serde_json::from_str(text).ok()?;
         let value = wire.v.unwrap_or_default();
-        if !value.is_well_formed() || (wire.f.is_some() && wire.p.is_some()) {
+        let f = match (wire.f, wire.i) {
+            (Some(_), Some(_)) => return None,
+            (Some(f), None) => Some(f),
+            (None, Some(i)) => Some(a1(&i)?),
+            (None, None) => None,
+        };
+        if !value.is_well_formed() || (f.is_some() && wire.p.is_some()) {
             return None;
         }
-        let f = wire.f.map(|t| formula(t, wire.a, wire.d));
+        let f = f.map(|t| formula(t, wire.a, wire.d));
         let value = if f.is_some() { Value::Empty } else { value };
         return Some(Decoded { value, formula: f, style: wire.s.filter(|s| !s.is_empty()), py: wire.p });
     }
@@ -95,6 +133,7 @@ pub(crate) fn decode(text: &str) -> Option<Decoded> {
     let (style, payload) = chars.as_str().split_once(':')?;
     let style = (!style.is_empty()).then(|| style.to_string());
     let plain = |value: Value| Some(Decoded { value, formula: None, style: style.clone(), py: None });
+    let with = |text: String| Some(Decoded { value: Value::Empty, formula: Some(formula(text, None, false)), style: style.clone(), py: None });
     match kind {
         'n' => payload.parse::<f64>().ok().filter(|n| n.is_finite()).and_then(|n| plain(Value::Number(n))),
         's' => plain(Value::Text(payload.into())),
@@ -104,7 +143,8 @@ pub(crate) fn decode(text: &str) -> Option<Decoded> {
             _ => None,
         },
         '_' => plain(Value::Empty),
-        '=' => Some(Decoded { value: Value::Empty, formula: Some(formula(payload.to_string(), None, false)), style, py: None }),
+        '=' => with(payload.to_string()),
+        'f' => with(a1(payload)?),
         _ => None,
     }
 }
@@ -115,7 +155,8 @@ mod tests {
     use gridcraft_core::{CellError, CellRef};
 
     fn back(cell: &Cell, style: Option<&str>) -> Decoded {
-        decode(&encode(cell, style)).unwrap_or_else(|| panic!("{} reads back", encode(cell, style)))
+        let text = encode(cell, style, |_| None);
+        decode(&text, |_| None).unwrap_or_else(|| panic!("{text} reads back"))
     }
 
     #[test]
@@ -155,13 +196,25 @@ mod tests {
         let mut b = a.clone();
         a.value = Value::Number(0.25);
         b.value = Value::Number(0.75);
-        assert_eq!(encode(&a, None), encode(&b, None));
+        assert_eq!(encode(&a, None, |_| None), encode(&b, None, |_| None));
     }
 
     #[test]
     fn hostile_cells_are_dropped() {
-        for text in ["", "n:NaN", "n:inf", "n:x", "b:2", "x:1", "n1", "{", "{\"v\":{\"t\":\"Array\",\"v\":{\"rows\":2,\"cols\":2,\"data\":[]}}}"] {
-            assert!(decode(text).is_none(), "{text:?}");
+        for text in [
+            "",
+            "n:NaN",
+            "n:inf",
+            "n:x",
+            "b:2",
+            "x:1",
+            "n1",
+            "{",
+            "{\"v\":{\"t\":\"Array\",\"v\":{\"rows\":2,\"cols\":2,\"data\":[]}}}",
+            "f:1|bad",
+            "{\"f\":\"A1\",\"i\":\"1|x\"}",
+        ] {
+            assert!(decode(text, |_| None).is_none(), "{text:?}");
         }
     }
 }

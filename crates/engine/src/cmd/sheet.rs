@@ -256,6 +256,34 @@ fn rewrite_many(cx: &mut Ctx, target: &str, edits: &[Edit]) -> Result<()> {
     super::edit::rewrite_all_formulas_many(&mut cx.wb, target, edits)
 }
 
+pub(crate) fn apply_line_edits(wb: &mut gridcraft_model::Workbook, sheet: usize, edits: &[Edit]) -> bool {
+    let Some(name) = wb.sheet(sheet).map(|s| s.name.clone()) else { return false };
+    let Some(sh) = wb.sheet_mut(sheet) else { return false };
+    for e in edits {
+        let (axis, at, count, insert) = match *e {
+            Edit::Insert { axis, at, count } => (axis, at, count, true),
+            Edit::Delete { axis, at, count } => (axis, at, count, false),
+            _ => return false,
+        };
+        match (axis, insert) {
+            (Axis::Rows, true) => sh.cells.shift_rows(at, i64::from(count)),
+            (Axis::Rows, false) => sh.cells.delete_rows(&[(at, count)]),
+            (Axis::Cols, true) => {
+                sh.cells.shift_cols(at, i64::from(count));
+                if at < sh.csv_min_columns {
+                    sh.csv_min_columns = sh.csv_min_columns.saturating_add(count).min(MAX_COLS);
+                }
+            }
+            (Axis::Cols, false) => {
+                sh.cells.delete_cols(&[(at, count)]);
+                sh.csv_min_columns -= count.min(sh.csv_min_columns.saturating_sub(at));
+            }
+        }
+        shift_sheet_features(sh, axis, at, count, insert);
+    }
+    super::edit::rewrite_all_formulas_many(wb, &name, edits).is_ok()
+}
+
 /// Inserting or deleting cells moves the copied block away from the stored source range, so, like
 /// Excel, it cancels copy/cut mode for this workbook (a later paste would take the wrong cells).
 fn cancel_copy_mode(s: &mut Session) {
@@ -673,7 +701,7 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
         }
     }
     let revision = d.revision;
-    let before = (d.wb.clone(), d.selection.clone());
+    let before = (d.wb.clone(), d.selection.clone(), d.edit_log());
     // Inside an undo group the nested steps add no undo entries of their own.
     let nested_entries = !s.in_group(d.uid);
     let result = insert_copied_steps(s, &clip, sheet, at, shift, cut);
@@ -694,6 +722,7 @@ fn insert_copied_cells(s: &mut Session, p: &Json) -> Result<Json> {
         Err(e) => {
             d.wb = before.0;
             d.selection = before.1;
+            d.cut_edit_log(before.2);
             d.calc.rebuild(&d.wb);
             s.clipboard = Some(clip);
             Err(e)

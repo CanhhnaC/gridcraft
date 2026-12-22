@@ -1,12 +1,20 @@
 //! Copy-on-write sparse cell storage.
 //!
-//! Cells live in bands of 64 rows, each band behind an `Arc`. Cloning a store (an undo snapshot)
-//! copies only the band pointers; editing a cell copies just its band.
+//! Cells live in bands of 64 rows, each band behind an `Arc`, and each row of a band behind an
+//! `Arc` too. Cloning a store (an undo snapshot) copies only the band pointers; editing a cell
+//! copies its band's row pointers and its own row, so a keystroke on a sheet of very wide rows
+//! copies (and later frees) one row, not 64.
+//!
+//! Each band keeps a journal of the cells written since it was made. [`CellStore::diff`] between a
+//! store and an older copy it was edited from reads the journal instead of comparing every cell of
+//! the bands they no longer share, so a co-editing flush after one keystroke compares one cell, not
+//! the 64 rows around it.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gridcraft_core::{CellRef, RangeRef};
 use serde::{Deserialize, Serialize};
@@ -19,10 +27,59 @@ fn has_value(cell: &Cell) -> bool {
     cell.has_content()
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+type Row = Arc<BTreeMap<u32, Cell>>;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Band {
-    /// row → (col → cell)
-    rows: BTreeMap<u32, BTreeMap<u32, Cell>>,
+    rows: BTreeMap<u32, Row>,
+    #[serde(skip)]
+    journal: Journal,
+}
+
+impl PartialEq for Band {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+    }
+}
+
+const JOURNAL_LIMIT: usize = 256;
+
+static NEXT_STAMP: AtomicU64 = AtomicU64::new(1);
+
+fn stamp() -> u64 {
+    NEXT_STAMP.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Debug)]
+struct Journal {
+    lineage: u64,
+    writes: Vec<(u64, CellRef)>,
+}
+
+impl Default for Journal {
+    fn default() -> Self {
+        Journal { lineage: stamp(), writes: Vec::new() }
+    }
+}
+
+impl Journal {
+    fn record(&mut self, at: CellRef) {
+        if self.writes.len() >= JOURNAL_LIMIT {
+            *self = Journal::default();
+        }
+        self.writes.push((stamp(), at));
+    }
+
+    fn after<'a>(&'a self, older: &Journal) -> Option<&'a [(u64, CellRef)]> {
+        let n = older.writes.len();
+        if self.lineage != older.lineage || self.writes.len() < n {
+            return None;
+        }
+        if n > 0 && self.writes.get(n - 1).map(|w| w.0) != older.writes.last().map(|w| w.0) {
+            return None;
+        }
+        self.writes.get(n..)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -50,7 +107,9 @@ impl CellStore {
         if !band.rows.get(&c.row).is_some_and(|r| r.contains_key(&c.col)) {
             return None;
         }
-        Arc::make_mut(band).rows.get_mut(&c.row)?.get_mut(&c.col)
+        let band = Arc::make_mut(band);
+        band.journal.record(c);
+        Arc::make_mut(band.rows.get_mut(&c.row)?).get_mut(&c.col)
     }
     /// Stores a cell; a default (empty, unstyled) cell is removed instead.
     pub fn set(&mut self, c: CellRef, cell: Cell) {
@@ -59,7 +118,8 @@ impl CellStore {
             return;
         }
         let band = Arc::make_mut(self.bands.entry(c.row / BAND).or_default());
-        if band.rows.entry(c.row).or_default().insert(c.col, cell).is_none() {
+        band.journal.record(c);
+        if Arc::make_mut(band.rows.entry(c.row).or_default()).insert(c.col, cell).is_none() {
             self.len += 1;
         }
     }
@@ -92,7 +152,8 @@ impl CellStore {
             return None;
         }
         let b = Arc::make_mut(band);
-        let row = b.rows.get_mut(&c.row)?;
+        b.journal.record(c);
+        let row = Arc::make_mut(b.rows.get_mut(&c.row)?);
         let old = row.remove(&c.col);
         if row.is_empty() {
             b.rows.remove(&c.row);
@@ -187,7 +248,8 @@ impl CellStore {
     }
     /// Positions whose cells differ between `self` and `other` (stored on one side only, or not
     /// equal). Bands both stores share are skipped, so comparing an edited copy with the store
-    /// it was cloned from only visits the bands the edit touched.
+    /// it was cloned from only visits the bands the edit touched, and in those only the cells
+    /// their journals say were written since.
     pub fn diff(&self, other: &CellStore) -> Vec<CellRef> {
         let empty = Band::default();
         let mut keys: Vec<u32> = self.bands.keys().chain(other.bands.keys()).copied().collect();
@@ -196,20 +258,35 @@ impl CellStore {
         let mut out = Vec::new();
         for k in keys {
             let (a, b) = (self.bands.get(&k), other.bands.get(&k));
-            if let (Some(a), Some(b)) = (a, b)
-                && Arc::ptr_eq(a, b)
-            {
-                continue;
+            if let (Some(a), Some(b)) = (a, b) {
+                if Arc::ptr_eq(a, b) {
+                    continue;
+                }
+                if let Some(writes) = a.journal.after(&b.journal).or_else(|| b.journal.after(&a.journal)) {
+                    let mut at: Vec<CellRef> = writes.iter().map(|w| w.1).collect();
+                    at.sort_unstable_by_key(|c| (c.row, c.col));
+                    at.dedup();
+                    out.extend(
+                        at.into_iter().filter(|c| a.rows.get(&c.row).and_then(|r| r.get(&c.col)) != b.rows.get(&c.row).and_then(|r| r.get(&c.col))),
+                    );
+                    continue;
+                }
             }
             let (a, b) = (a.map_or(&empty, |x| x), b.map_or(&empty, |x| x));
             for (row, cols) in &a.rows {
-                for (col, cell) in cols {
+                if b.rows.get(row).is_some_and(|other| Arc::ptr_eq(cols, other)) {
+                    continue;
+                }
+                for (col, cell) in cols.iter() {
                     if b.rows.get(row).and_then(|r| r.get(col)) != Some(cell) {
                         out.push(CellRef::new(*row, *col));
                     }
                 }
             }
             for (row, cols) in &b.rows {
+                if a.rows.get(row).is_some_and(|other| Arc::ptr_eq(cols, other)) {
+                    continue;
+                }
                 for col in cols.keys() {
                     if !a.rows.get(row).is_some_and(|r| r.contains_key(col)) {
                         out.push(CellRef::new(*row, *col));
@@ -236,7 +313,10 @@ impl CellStore {
             for (row, cols) in &band.rows {
                 bytes = bytes.saturating_add(size_of::<u32>() + 3 * size_of::<usize>());
                 let next_row = next.and_then(|b| b.rows.get(row));
-                for (col, cell) in cols {
+                if next_row.is_some_and(|r| Arc::ptr_eq(r, cols)) {
+                    continue;
+                }
+                for (col, cell) in cols.iter() {
                     // Cells and BTreeMap nodes are duplicated with a cloned band even when
                     // their formula/value Arcs are still shared with the next snapshot.
                     bytes = bytes.saturating_add(size_of::<u32>() + size_of::<Cell>() + 3 * size_of::<usize>());
@@ -370,17 +450,19 @@ impl CellStore {
                 let Some(band) = self.bands.remove(&key) else { continue };
                 for (row, taken) in Arc::unwrap_or_clone(band).rows {
                     self.len -= taken.len();
-                    out.push((row, taken));
+                    out.push((row, Arc::unwrap_or_clone(taken)));
                 }
                 continue;
             }
             let band = Arc::make_mut(band);
+            band.journal = Journal::default();
             let mut block = band.rows.split_off(&r0);
             let mut tail = match r1.checked_add(1) {
                 Some(next) => block.split_off(&next),
                 None => BTreeMap::new(),
             };
-            for (row, mut kept) in block {
+            for (row, kept) in block {
+                let mut kept = Arc::unwrap_or_clone(kept);
                 let taken = if whole_rows {
                     std::mem::take(&mut kept)
                 } else if c1.checked_add(1).is_none_or(|next| kept.range(next..).next().is_none()) {
@@ -394,7 +476,7 @@ impl CellStore {
                     taken
                 };
                 if !kept.is_empty() {
-                    band.rows.insert(row, kept);
+                    band.rows.insert(row, Arc::new(kept));
                 }
                 if !taken.is_empty() {
                     self.len -= taken.len();
@@ -431,6 +513,7 @@ impl CellStore {
                 continue;
             }
             let band = Arc::make_mut(self.bands.entry(key).or_default());
+            band.journal = Journal::default();
             for (row, mut cols) in group.drain(..) {
                 match band.rows.entry(row) {
                     Entry::Vacant(slot) => {
@@ -439,11 +522,11 @@ impl CellStore {
                         }
                         if !cols.is_empty() {
                             self.len += cols.len();
-                            slot.insert(cols);
+                            slot.insert(Arc::new(cols));
                         }
                     }
                     Entry::Occupied(mut slot) => {
-                        let dest = slot.get_mut();
+                        let dest = Arc::make_mut(slot.get_mut());
                         for (col, cell) in cols {
                             if cell.is_blank() {
                                 if dest.remove(&col).is_some() {
@@ -534,6 +617,33 @@ mod tests {
         s.set(c(700, 3), Cell::value("new".into()));
         s.remove(c(900, 0));
         assert_eq!(snap.diff(&s), [c(5, 0), c(700, 3), c(900, 0)]);
+    }
+
+    #[test]
+    fn diff_finds_the_writes_of_copies_that_went_apart() {
+        let mut base = CellStore::new();
+        for r in 0..64 {
+            for col in 0..50 {
+                base.set(c(r, col), Cell::value(f64::from(r * 100 + col).into()));
+            }
+        }
+        let mut left = base.clone();
+        let mut right = base.clone();
+        left.set(c(3, 3), Cell::value("left".into()));
+        right.set(c(4, 4), Cell::value("right".into()));
+        right.set(c(4, 4), Cell::value(405.0.into()));
+        assert_eq!(left.diff(&right), [c(3, 3), c(4, 4)]);
+        let mut far = base.clone();
+        for i in 0..(JOURNAL_LIMIT as u32 + 10) {
+            far.set(c(i % 64, 7), Cell::value(f64::from(i).into()));
+        }
+        far.remove(c(9, 9));
+        let mut by_cell = base.diff(&far);
+        by_cell.sort_unstable_by_key(|x| (x.row, x.col));
+        assert_eq!(by_cell.len(), 65, "every row's column H and the removed J10");
+        let mut shifted = base.clone();
+        shifted.shift_cols_in_rows(10, 10, 0, 1);
+        assert_eq!(base.diff(&shifted).len(), 51, "row 11 moved one column right");
     }
 
     #[test]

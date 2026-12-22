@@ -3,6 +3,8 @@ use super::{SheetApp, clean_error, editor, formula_bar, formula_locale, json, no
 /// Why a draft whose sheet was deleted while it was open is dropped.
 pub(crate) const DRAFT_SHEET_GONE: &str = "The sheet of the cell being edited was deleted, so the entry was discarded.";
 
+pub(crate) const DRAFT_CELL_GONE: &str = "Someone else deleted the row or column of the cell being edited, so the entry was discarded.";
+
 /// Why a draft of Python code that sheet protection hid while it was open is dropped.
 pub(crate) const DRAFT_CODE_HIDDEN: &str = "Sheet protection now hides the code of the cell being edited, so the entry was discarded.";
 
@@ -252,8 +254,25 @@ impl SheetApp {
     /// it holds Python code that sheet protection now hides (a draft in Python mode, or one that
     /// began on a Python cell's code): neither editor shows hidden code, as the Python editor
     /// window closes then too. A draft typed over a Python cell holds only what was typed, so it
-    /// stays open.
-    pub(crate) fn follow_open_draft(&mut self) {
+    /// stays open. While co-editing, the draft also moves with the rows and columns someone else
+    /// inserted or deleted before its cell, and is dropped with a message when they deleted its
+    /// row or column. The host runs this after taking in the room's changes too.
+    pub fn follow_open_draft(&mut self) {
+        let lines = self.session.collab_take_moved();
+        if let Some(ed) = self.editor.as_mut() {
+            for m in lines.iter().filter(|m| m.doc == ed.doc && (m.sheet == ed.sheet_uid || (ed.sheet_uid == 0 && m.index == ed.sheet))) {
+                let Some(cell) = gridcraft_engine::collab::follow_cell(ed.cell, &m.edits) else {
+                    self.editor = None;
+                    self.session.mode = gridcraft_engine::Mode::Ready;
+                    self.message = Some(("GridCraft".into(), DRAFT_CELL_GONE.into()));
+                    return;
+                };
+                if cell != ed.cell {
+                    ed.cell = cell;
+                    ed.point_anchor = None;
+                }
+            }
+        }
         let Some(ed) = self.editor.as_ref() else { return };
         let Some(d) = self.session.documents().iter().find(|d| d.uid == ed.doc) else { return };
         let order = editor::sheet_order(&d.wb);

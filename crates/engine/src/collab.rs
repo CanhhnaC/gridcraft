@@ -5,23 +5,67 @@
 //! then applies what other replicas sent: an apply makes no undo step, writes nothing back, and a
 //! panic in it leaves the model as it was and stops co-editing that workbook.
 //!
-//! Phase 1 limits, each refused with a message instead of being half supported:
-//! - Undo and Redo: a snapshot undo would also take back other people's edits.
-//! - Inserting or deleting rows or columns: cells are keyed by their original row and column, and
-//!   a shift would rewrite every cell after it.
+//! Rows and columns inserted or deleted travel as what they are: each command logs the line edits
+//! it made ([`DocState::line_edits`]) and the flush writes them, and another replica's arrive as
+//! edits the engine makes itself (`cmd::sheet::apply_line_edits`). This session's
+//! selections follow them ([`Selection::follow`]); while a cell is being edited they are also kept
+//! for the host to move its draft with ([`Session::collab_take_moved`]).
+//!
+//! Commands that sort or move cells by position log the sheet ([`DocState::moved_cells`]), and the
+//! flush says so. What the replica finds after an apply about changes made at once (another
+//! version kept, ranges that may point at old places, cells moved under someone typing) is told
+//! as a message ([`gridcraft_collab::Notice`]).
+//!
+//! Undo and Redo take back this session's own steps and leave everyone else's: each step the
+//! engine records (a [`crate::HistoryEntry`]) is flushed as one commit, and `edit.undo` and
+//! `edit.redo` go to the replica's undo manager, whose result the model takes as it takes an
+//! import. The history's snapshots only roll back a command that fails or a group rolled back,
+//! before its flush. A change the engine records no step for is flushed apart, and undo passes
+//! over it.
 
 use std::sync::Arc;
 
 use gridcraft_collab::{Applied, Replica};
+use gridcraft_formula::adjust::Edit;
 use gridcraft_model::Workbook;
 
 use crate::{DocState, EngineError, Mode as EditMode, Result, Selection, Session, Trust, UiRequest};
 
-pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Presence, SCHEMA, View, loro};
+pub use crate::selection::follow_cell;
+pub use gridcraft_collab::{Error, LOCAL_ORIGIN, Link, Notice, PLAIN_ORIGIN, Presence, SCHEMA, View, loro};
 
-pub const UNDO_OFF: &str = "Undo and Redo aren't available while co-editing yet.";
-pub const STRUCTURE_OFF: &str = "Inserting or deleting rows or columns isn't available while co-editing yet.";
 pub const READ_ONLY: &str = "You can view this workbook but not edit it in this room.";
+pub const OBJECT_REPLACED: &str =
+    "Someone else changed a chart, picture, shape, table, rule or comment you changed at the same time, and their version was kept.";
+pub const SETTING_REPLACED: &str = "Someone else changed a sheet or workbook setting you changed at the same time, and their value was kept.";
+pub const NAME_REPLACED: &str = "Someone else changed a defined name you changed at the same time, and their definition was kept.";
+pub const RANGES_MAY_BE_OFF: &str = "Rows or columns were inserted or deleted while a chart, rule, table or other object on the same sheet was being changed. Check the ranges it uses.";
+pub const CELLS_MOVED: &str =
+    "Someone sorted or moved cells on a sheet you were editing at the same time. Check that your edits are where you expect them.";
+
+pub fn notice_text(n: Notice) -> &'static str {
+    match n {
+        Notice::ObjectReplaced => OBJECT_REPLACED,
+        Notice::SettingReplaced => SETTING_REPLACED,
+        Notice::NameReplaced => NAME_REPLACED,
+        Notice::RangesMayBeOff => RANGES_MAY_BE_OFF,
+        Notice::CellsMoved => CELLS_MOVED,
+    }
+}
+
+/// Rows and columns another co-editor inserted or deleted on one sheet, which arrived while a
+/// cell was being edited ([`Session::collab_take_moved`]): a draft on that sheet moves with its
+/// cell ([`follow_cell`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Moved {
+    /// The workbook (`DocState::uid`).
+    pub doc: u64,
+    /// The sheet's identity (`model::SheetUid`).
+    pub sheet: u64,
+    /// Its index once the edits are made.
+    pub index: usize,
+    pub edits: Vec<Edit>,
+}
 
 /// How a document takes part in a room.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -70,9 +114,14 @@ impl Session {
     }
 
     /// Opens the workbook a room holds (or a placeholder sheet until its first update arrives) as
-    /// a new document, in place of an untouched blank Book1 as `file.open` does. Returns its index.
+    /// a new document, in place of an untouched blank Book1 as `file.open` does, and tells the
+    /// person what the room's seed left out. Returns its index.
     pub fn collab_join(&mut self, link: Link, title: &str) -> Result<usize> {
         let (replica, wb) = Replica::join(link, |wb| prepare(wb, !wb.macros_read.is_empty())).map_err(|e| EngineError::Other(e.to_string()))?;
+        let left_out = replica.left_out();
+        if !left_out.is_empty() {
+            self.ui_requests.push(UiRequest::Message(format!("This shared workbook leaves out {}.", left_out.join("; "))));
+        }
         let mut d = DocState::new((*wb).clone(), None, title.to_string(), Trust::FromFile);
         d.collab = Mode::Edit;
         let doc = d.uid;
@@ -111,6 +160,8 @@ impl Session {
         self.collab.retain(|c| c.doc != doc);
         if let Some(d) = self.docs.iter_mut().find(|d| d.uid == doc) {
             d.collab = Mode::Off;
+            d.line_edits.clear();
+            d.moved_cells.clear();
         }
     }
 
@@ -151,10 +202,11 @@ impl Session {
         self.collab.retain(|c| self.docs.iter().any(|d| d.uid == c.doc && d.collab != Mode::Off));
         for ci in 0..self.collab.len() {
             let doc = self.collab[ci].doc;
-            if self.collab[ci].stopped.is_none()
-                && !self.in_group(doc)
-                && let Some(di) = self.document_index(doc)
-            {
+            let Some(di) = self.document_index(doc) else { continue };
+            if self.collab[ci].stopped.is_some() {
+                self.docs[di].line_edits.clear();
+                self.docs[di].moved_cells.clear();
+            } else if !self.in_group(doc) {
                 self.sync_doc(ci, di);
             }
         }
@@ -163,8 +215,12 @@ impl Session {
     fn sync_doc(&mut self, ci: usize, di: usize) {
         let c = &mut self.collab[ci];
         let d = &mut self.docs[di];
+        let step = d.undo.last().map(|e| e.label.as_str());
+        let flushed = if d.collab == Mode::Edit { c.replica.flush(&d.wb, &d.line_edits, &d.moved_cells, step) } else { Ok(false) };
+        d.line_edits.clear();
+        d.moved_cells.clear();
         if d.collab == Mode::Edit {
-            if let Err(e) = c.replica.flush(&d.wb) {
+            if let Err(e) = flushed {
                 let why = e.to_string();
                 c.stopped = Some(why.clone());
                 self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
@@ -183,15 +239,24 @@ impl Session {
         let before = d.wb.clone();
         let calc = &mut d.calc;
         let replica = &mut c.replica;
+        let mut redecoded = 0;
+        let mut notices = Vec::new();
+        let mut moved = Vec::new();
+        replica.set_mend(d.collab == Mode::Edit);
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replica.apply(&before, |wb, applied| {
+            replica.apply(&before, crate::cmd::sheet::apply_line_edits, |wb, applied| {
+                redecoded = applied.redecoded;
+                notices.extend(applied.notices.iter().copied());
+                moved.clone_from(&applied.edits);
                 prepare(wb, applied.macros);
                 recalc(calc, wb, applied);
             })
         }));
         match applied {
             Ok(Ok(Some(wb))) => {
-                self.take_applied(di, &before, wb);
+                self.collab_redecoded += redecoded;
+                self.ui_requests.extend(notices.into_iter().map(|n| UiRequest::Message(notice_text(n).to_string())));
+                self.take_applied(di, &before, wb, &moved);
                 self.verify(ci, di, "apply");
             }
             Ok(Ok(None)) => {}
@@ -215,7 +280,7 @@ impl Session {
 
     /// Makes `wb`, the model with a remote change applied, the document's: no undo step, and the
     /// selections follow their sheets.
-    fn take_applied(&mut self, di: usize, before: &Arc<Workbook>, wb: Arc<Workbook>) {
+    fn take_applied(&mut self, di: usize, before: &Arc<Workbook>, wb: Arc<Workbook>, moved: &[(usize, Vec<Edit>)]) {
         let active_doc = self.active == di;
         let d = &mut self.docs[di];
         let active_uid = before.sheets.get(before.active_sheet()).map(|s| s.uid.get());
@@ -228,6 +293,22 @@ impl Session {
         let kept_active = active_uid.is_some_and(|u| wb.sheets.get(wb.active_sheet()).is_some_and(|s| s.uid.get() == u));
         d.wb = wb;
         d.revision += 1;
+        for (i, edits) in moved {
+            if let Some(sel) = d.sheet_selections.get_mut(*i) {
+                sel.follow(edits);
+            }
+            if kept_active && *i == d.wb.active_sheet() {
+                d.selection.follow(edits);
+                if let Some(sh) = d.wb.sheet(*i) {
+                    d.selection.expand_merges(sh);
+                }
+            }
+            if self.mode != EditMode::Ready
+                && let Some(sh) = d.wb.sheet(*i)
+            {
+                self.collab_moved.push(Moved { doc: d.uid, sheet: sh.uid.get(), index: *i, edits: edits.clone() });
+            }
+        }
         if !kept_active {
             let mut sel = Selection::default();
             if let Some(sh) = d.wb.active() {
@@ -238,6 +319,79 @@ impl Session {
                 self.mode = EditMode::Ready;
             }
         }
+    }
+
+    pub(crate) fn collab_can_undo(&self, redo: bool) -> Option<std::result::Result<(), String>> {
+        let d = self.active()?;
+        let c = self.coedit(d.uid).filter(|c| c.stopped.is_none() && d.collab != Mode::Off)?;
+        Some(match d.collab {
+            Mode::Read => Err(READ_ONLY.into()),
+            _ if if redo { c.replica.can_redo() } else { c.replica.can_undo() } => Ok(()),
+            _ => Err(if redo { "nothing to redo" } else { "nothing to undo" }.into()),
+        })
+    }
+
+    pub(crate) fn collab_undo(&mut self, redo: bool, steps: u32) -> Option<Result<serde_json::Value>> {
+        let di = self.active;
+        let ci = self.collab.iter().position(|c| self.docs.get(di).is_some_and(|d| c.doc == d.uid) && c.stopped.is_none())?;
+        if self.docs[di].collab != Mode::Edit {
+            return None;
+        }
+        self.sync_doc(ci, di);
+        let mut label = None;
+        for _ in 0..steps {
+            if self.collab[ci].stopped.is_some() {
+                break;
+            }
+            let c = &mut self.collab[ci];
+            let d = &mut self.docs[di];
+            let before = d.wb.clone();
+            let calc = &mut d.calc;
+            let replica = &mut c.replica;
+            let mut moved = Vec::new();
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replica.undo(&before, redo, crate::cmd::sheet::apply_line_edits, |wb, applied| {
+                    moved.clone_from(&applied.edits);
+                    prepare(wb, applied.macros);
+                    recalc(calc, wb, applied);
+                })
+            }));
+            match done {
+                Ok(Ok(Some((wb, step)))) => {
+                    label = Some(step);
+                    self.take_applied(di, &before, wb, &moved);
+                    self.verify(ci, di, if redo { "redo" } else { "undo" });
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    let why = e.to_string();
+                    self.collab[ci].stopped = Some(why.clone());
+                    self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}")));
+                    break;
+                }
+                Err(_) => {
+                    let d = &mut self.docs[di];
+                    d.wb = before;
+                    d.calc.rebuild(&d.wb);
+                    let why = "an undo could not be applied".to_string();
+                    self.collab[ci].stopped = Some(why.clone());
+                    self.ui_requests.push(UiRequest::Message(format!("Co-editing stopped: {why}. Your copy is kept as it was.")));
+                    break;
+                }
+            }
+        }
+        Some(match (label, &self.collab[ci].stopped) {
+            (Some(label), _) if redo => Ok(serde_json::json!({ "redone": label })),
+            (Some(label), _) => Ok(serde_json::json!({ "undone": label })),
+            (None, Some(why)) => Err(EngineError::Other(format!("Co-editing stopped: {why}"))),
+            (None, None) => Err(EngineError::Other(if redo { "nothing to redo" } else { "nothing to undo" }.into())),
+        })
+    }
+
+    /// The rows and columns other co-editors inserted or deleted while a cell was being edited
+    /// (the session's mode not Ready), since the last call: the host moves its draft with them.
+    pub fn collab_take_moved(&mut self) -> Vec<Moved> {
+        std::mem::take(&mut self.collab_moved)
     }
 
     /// The main check: the document's model equals a model read fresh from its replica's
@@ -276,7 +430,15 @@ pub(crate) fn refusal(s: &Session, spec: &crate::CommandSpec) -> Option<&'static
     (d.collab == Mode::Read && spec.undoable).then_some(READ_ONLY)
 }
 
-pub(crate) fn refuses_edits(d: &DocState, edits: &[(String, gridcraft_formula::adjust::Edit)]) -> bool {
+pub(crate) fn log_line_edits(d: &mut DocState, after: &Workbook, edits: &[(String, gridcraft_formula::adjust::Edit)]) {
     use gridcraft_formula::adjust::Edit;
-    d.collab != Mode::Off && edits.iter().any(|(_, e)| matches!(e, Edit::Insert { .. } | Edit::Delete { .. }))
+    if d.collab != Mode::Edit {
+        return;
+    }
+    for (name, e) in edits.iter().filter(|(_, e)| matches!(e, Edit::Insert { .. } | Edit::Delete { .. })) {
+        let uid = [after, &*d.wb].into_iter().find_map(|wb| wb.sheets.iter().find(|s| s.name == *name).map(|s| s.uid.get()));
+        if let Some(uid) = uid {
+            d.line_edits.push((uid, e.clone()));
+        }
+    }
 }

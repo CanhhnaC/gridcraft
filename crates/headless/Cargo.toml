@@ -1,0 +1,16 @@
+[package]
+name = "gridcraft-headless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "GridCraft with no window: a workbook file into a co-editing room's snapshot, and a snapshot back into an .xlsx"
+
+[lints]
+workspace = true
+
+[dependencies]
+gridcraft-engine = { workspace = true }
+gridcraft-xlsx = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

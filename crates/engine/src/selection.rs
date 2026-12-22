@@ -1,6 +1,7 @@
 //! Cell selection: one or more ranges with an active cell.
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef};
+use gridcraft_formula::adjust::{Axis, Edit};
 use gridcraft_model::Sheet;
 use serde::{Deserialize, Serialize};
 
@@ -135,6 +136,68 @@ impl Selection {
         }
         self.active = CellRef::new(row.clamp(0, MAX_ROWS as i64 - 1) as u32, col.clamp(0, MAX_COLS as i64 - 1) as u32);
     }
+    /// Follows rows and columns someone else inserted or deleted: each area keeps its cells, one
+    /// whose lines all went keeps the line that took their place, and whole rows and columns stay
+    /// whole. The active cell and the anchor stay in the current area.
+    pub fn follow(&mut self, edits: &[Edit]) {
+        for e in edits {
+            let Some((axis, at, count, insert)) = line_edit(e) else { continue };
+            let last = if axis == Axis::Rows { MAX_ROWS - 1 } else { MAX_COLS - 1 };
+            let first_kept = |i: u32| follow_line(i, (at, count, insert), last).unwrap_or(if insert { last } else { at });
+            let last_kept = |i: u32| follow_line(i, (at, count, insert), last).unwrap_or(if insert { last } else { at.saturating_sub(1) });
+            for r in &mut self.ranges {
+                let (start, end) = (line(&mut r.start, axis), line(&mut r.end, axis));
+                if (*start, *end) == (0, last) {
+                    continue;
+                }
+                let (s, e) = (first_kept(*start), last_kept(*end));
+                (*start, *end) = (s, e.max(s));
+            }
+            for c in [&mut self.active, &mut self.anchor] {
+                let i = line(c, axis);
+                *i = first_kept(*i);
+            }
+        }
+        let r = self.current();
+        for c in [&mut self.active, &mut self.anchor] {
+            *c = CellRef::new(c.row.clamp(r.start.row, r.end.row), c.col.clamp(r.start.col, r.end.col));
+        }
+    }
+}
+
+fn line_edit(e: &Edit) -> Option<(Axis, u32, u32, bool)> {
+    match *e {
+        Edit::Insert { axis, at, count } => Some((axis, at, count, true)),
+        Edit::Delete { axis, at, count } => Some((axis, at, count, false)),
+        _ => None,
+    }
+}
+
+fn line(c: &mut CellRef, axis: Axis) -> &mut u32 {
+    match axis {
+        Axis::Rows => &mut c.row,
+        Axis::Cols => &mut c.col,
+    }
+}
+
+fn follow_line(i: u32, (at, count, insert): (u32, u32, bool), last: u32) -> Option<u32> {
+    match (insert, i >= at) {
+        (_, false) => Some(i),
+        (true, true) => i.checked_add(count).filter(|&n| n <= last),
+        (false, true) => i.checked_sub(count).filter(|_| i >= at.saturating_add(count)),
+    }
+}
+
+/// Where cell `c` goes when someone else inserts or deletes rows and columns: `None` when its row
+/// or column was deleted or pushed off the sheet.
+pub fn follow_cell(c: CellRef, edits: &[Edit]) -> Option<CellRef> {
+    edits.iter().try_fold(c, |mut c, e| {
+        let Some((axis, at, count, insert)) = line_edit(e) else { return Some(c) };
+        let last = if axis == Axis::Rows { MAX_ROWS - 1 } else { MAX_COLS - 1 };
+        let i = line(&mut c, axis);
+        *i = follow_line(*i, (at, count, insert), last)?;
+        Some(c)
+    })
 }
 
 /// `r` grown until every merged cell it touches is inside it. Whole columns and whole rows stay

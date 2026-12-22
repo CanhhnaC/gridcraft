@@ -54,3 +54,32 @@ fn undo_takes_back_only_local_edits() {
     assert!(cells.get(&key(theirs)).is_some(), "the remote edit stays");
     assert!(!undo.can_undo(), "the remote edit is not on this replica's undo stack");
 }
+
+/// Why undo is not Loro's `UndoManager`: it rebases a step's inverse over later writes, and a later
+/// map write wins, so another person's write to a key drops this replica's inverse for it.
+#[test]
+fn loro_undo_loses_the_original_when_another_overwrites_and_takes_it_back() {
+    let (bob, ann) = (LoroDoc::new(), LoroDoc::new());
+    let at = key(CellRef::new(0, 0));
+    bob.get_map("cells").insert(&at, "original").unwrap();
+    bob.commit();
+    ann.import(&bob.export(ExportMode::Snapshot).unwrap()).unwrap();
+    let (mut bob_undo, mut ann_undo) = (UndoManager::new(&bob), UndoManager::new(&ann));
+
+    bob.get_map("cells").insert(&at, "bob").unwrap();
+    bob.commit();
+    ann.import(&bob.export(ExportMode::updates(&ann.oplog_vv())).unwrap()).unwrap();
+    ann.get_map("cells").insert(&at, "ann").unwrap();
+    ann.commit();
+    assert!(ann_undo.undo().unwrap());
+    bob.import(&ann.export(ExportMode::updates(&bob.oplog_vv())).unwrap()).unwrap();
+
+    let read = |doc: &LoroDoc| match doc.get_map("cells").get(&at).and_then(|v| v.into_value().ok()) {
+        Some(LoroValue::String(s)) => s.to_string(),
+        other => format!("{other:?}"),
+    };
+    assert_eq!(read(&bob), "bob", "Ann's undo gave Bob's write back");
+    assert!(bob_undo.can_undo(), "Bob's step is still on his stack");
+    bob_undo.undo().unwrap();
+    assert_ne!(read(&bob), "original", "Loro's undo does not give back the original: Ann's later write to the key dropped Bob's inverse");
+}

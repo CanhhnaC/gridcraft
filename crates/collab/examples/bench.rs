@@ -76,7 +76,7 @@ fn timing(shape: &str, rows: u32, cols: u32, reps: u32) {
         assert_eq!(next.sheets[0].cells.diff(&a_model.sheets[0].cells).len(), 1);
         s.diff.push(t.elapsed());
         let t = Instant::now();
-        assert!(a.flush(&next).expect("flush"));
+        assert!(a.flush(&next, &[], &[], Some("Edit")).expect("flush"));
         let flush = t.elapsed();
         s.set.push(set);
         s.flush.push(flush);
@@ -97,7 +97,7 @@ fn timing(shape: &str, rows: u32, cols: u32, reps: u32) {
             s.import.push(took);
         }
         let t = Instant::now();
-        b_model = b.apply(&b_model, |_, _| {}).expect("apply").expect("a change");
+        b_model = b.apply(&b_model, |_, _, _| false, |_, _| {}).expect("apply").expect("a change");
         s.apply.push(t.elapsed());
         assert_eq!(b_model.sheets[0].cells.get(at).map(|c| c.value.clone()), Some(value));
 
@@ -106,7 +106,7 @@ fn timing(shape: &str, rows: u32, cols: u32, reps: u32) {
         Arc::make_mut(&mut next.sheets[0]).set_value(at, Value::Text(format!("b{i}").into()));
         let next = Arc::new(next);
         let t = Instant::now();
-        assert!(b.flush(&next).expect("flush"));
+        assert!(b.flush(&next, &[], &[], Some("Edit")).expect("flush"));
         let took = t.elapsed();
         if touched.insert(at.row / 100) {
             s.b_first.push(took);
@@ -115,7 +115,7 @@ fn timing(shape: &str, rows: u32, cols: u32, reps: u32) {
         }
         b_model = next;
         a.link().import(&b.link().take_local().expect("an update")).expect("import");
-        a_model = a.apply(&a_model, |_, _| {}).expect("apply").expect("a change");
+        a_model = a.apply(&a_model, |_, _, _| false, |_, _| {}).expect("apply").expect("a change");
     }
 
     for i in 0..reps.min(50) {
@@ -124,7 +124,7 @@ fn timing(shape: &str, rows: u32, cols: u32, reps: u32) {
         Arc::make_mut(&mut next.sheets[0]).rows.insert(row, LineInfo { size: Some(30.0 + i as f32), custom: true, ..LineInfo::default() });
         let next = Arc::new(next);
         let t = Instant::now();
-        assert!(a.flush(&next).expect("flush"));
+        assert!(a.flush(&next, &[], &[], Some("Edit")).expect("flush"));
         s.height.push(t.elapsed());
         a_model = next;
         s.height_bytes.push(a.link().take_local().expect("an update").len());

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gridcraft_core::{CellRef, Value};
-use gridcraft_model::{Cell, Formula, LineInfo, Sheet, Style, Workbook};
+use gridcraft_model::{Cell, CellPicture, Formula, LineInfo, Sheet, Style, Workbook};
 
 use crate::peer::Peer;
 
@@ -147,4 +147,41 @@ fn a_large_first_update_is_read_in_one_pass() {
     let mut b = Peer { replica, model };
     b.receive(&a.replica.link().take_local().unwrap());
     assert_eq!(a.view(), b.view());
+}
+
+#[test]
+fn a_cell_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
+    let bytes = vec![0x89, b'P', b'N', b'G', 7, 7, 7];
+    let mut wb = Workbook::new();
+    if let Some(s) = wb.sheet_mut(0) {
+        s.cell_pictures.insert(at(1, 1), Arc::new(CellPicture { data: bytes.clone(), mime: "image/png".into(), alt: "logo".into() }));
+    }
+    let a = Peer::seed(wb);
+    let media = a.replica.link().take_media();
+    assert_eq!(media.iter().map(|(_, b)| b.to_vec()).collect::<Vec<_>>(), vec![bytes.clone()]);
+    let mut b = Peer::join(&a.snapshot());
+    let data = |p: &Peer| p.model.sheet(0).and_then(|s| s.cell_pictures.get(&at(1, 1))).map(|c| c.data.clone()).unwrap_or_default();
+    assert_ne!(data(&b), bytes);
+    assert_eq!(b.replica.link().missing_media(), vec![media[0].0.clone()]);
+    assert!(b.replica.link().put_media(&media[0].0, bytes.clone()));
+    b.sync("media");
+    assert_eq!(data(&b), bytes);
+    assert_eq!(b.model.sheet(0).and_then(|s| s.cell_pictures.get(&at(1, 1))).map(|c| c.alt.clone()), Some("logo".to_string()));
+}
+
+#[test]
+fn the_file_version_a_file_named_its_writer_with_reaches_whoever_joins() {
+    use gridcraft_model::preserved::{Preserved, PreservedXml};
+    let excel = r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="11008"/>"#;
+    let mut wb = sample();
+    let elements =
+        vec![PreservedXml { slot: "fileVersion".into(), xml: excel.into() }, PreservedXml { slot: "calcPr".into(), xml: "<calcPr/>".into() }];
+    wb.preserved = Some(Arc::new(Preserved { elements, ..Preserved::default() }));
+    let a = Peer::seed(wb);
+    let mut b = Peer::join(&a.snapshot());
+    let kept = |p: &Peer| p.model.preserved.as_ref().map(|p| p.elements.iter().map(|e| e.xml.clone()).collect::<Vec<_>>());
+    assert_eq!(kept(&b), Some(vec![excel.to_string()]), "the file's version crosses; the rest of what the file kept does not");
+    b.edit(|wb| Arc::make_mut(&mut wb.sheets[0]).set_value(at(9, 9), Value::Number(9.0)));
+    assert_eq!(kept(&b), Some(vec![excel.to_string()]));
+    assert_eq!(kept(&a).map(|e| e.len()), Some(2), "the seeder keeps all it read");
 }

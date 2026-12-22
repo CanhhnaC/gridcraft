@@ -55,7 +55,7 @@ pub use csv::{MAX_CSV_BYTES, decode_text, read_csv, read_csv_with_report, write_
 pub use fmla::GOOGLE_SHEETS_ADVISORY_PREFIX;
 pub use ods::read_ods;
 pub use package::MAX_PART;
-pub use passthrough::{native_chart_sheet_omissions, native_workbook, rebase_links};
+pub use passthrough::{is_kept_file_version, native_chart_sheet_omissions, native_workbook, rebase_links};
 pub use pivot_model::{
     ModelPivotColumn, ModelPivotDataType, ModelPivotFieldRef, ModelPivotFilter, ModelPivotLayout, ModelPivotMeasure, ModelPivotPartInfo,
     ModelPivotRelationship, ModelPivotScalar, ModelPivotSpec, ModelPivotTable, ModelPivotValue, attach_model_pivot, read_kept_model_pivots,
@@ -245,6 +245,16 @@ impl XlsxKind {
     /// Whether this kind may carry a VBA project (`.xlsm`, `.xltm`).
     pub fn is_macro_enabled(self) -> bool {
         matches!(self, XlsxKind::MacroWorkbook | XlsxKind::MacroTemplate)
+    }
+}
+
+/// Whether `kept`, an embedded chart kept from a file on sheet `si`, is exactly the chart part
+/// GridCraft writes for the chart it was read as: then writing the chart from the model loses
+/// nothing of the file.
+pub fn chart_is_own_write(wb: &Workbook, si: usize, kept: &gridcraft_model::preserved::PreservedChart) -> bool {
+    match kept.parts.as_slice() {
+        [part] => part.rels.is_empty() && *part.data == *chart::write_chart(wb, si, &kept.chart, "").as_bytes(),
+        _ => false,
     }
 }
 
