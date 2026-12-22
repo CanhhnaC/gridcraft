@@ -312,7 +312,10 @@ impl<'a> Walk<'a> {
         };
         match self.dir {
             Dir::Encode => {
-                let keys = o.get("range").and_then(range_pos).and_then(|((_, c0), (_, c1))| (c0..=c1).map(|c| key(host.cols, c)).collect::<Option<Vec<_>>>());
+                let keys = o
+                    .get("range")
+                    .and_then(range_pos)
+                    .and_then(|((_, c0), (_, c1))| (c0..=c1).map(|c| key(host.cols, c)).collect::<Option<Vec<_>>>());
                 if let Some(keys) = keys {
                     o.insert("col_keys".to_string(), Json::from(keys));
                 }
@@ -468,7 +471,13 @@ pub(crate) fn list(field: &str, v: &Json, host: &SheetLines<'_>, book: &Book<'_>
 /// that moved lines. An entry the document's own text already yields under the new lines (its
 /// ranges follow them by id) is left as written; one whose ranges are all gone stays, unseen, so
 /// that it returns with its lines.
-pub(crate) fn list_after(field: &str, (old, new): (&Json, &Json), held: &[Json], (old_host, old_book): (&SheetLines<'_>, &Book<'_>), (host, book): (&SheetLines<'_>, &Book<'_>)) -> (Json, Json, Vec<usize>) {
+pub(crate) fn list_after(
+    field: &str,
+    (old, new): (&Json, &Json),
+    held: &[Json],
+    (old_host, old_book): (&SheetLines<'_>, &Book<'_>),
+    (host, book): (&SheetLines<'_>, &Book<'_>),
+) -> (Json, Json, Vec<usize>) {
     let (mut old_enc, _) = list(field, old, old_host, old_book);
     if let Json::Array(items) = &mut old_enc
         && held.len() == items.len()

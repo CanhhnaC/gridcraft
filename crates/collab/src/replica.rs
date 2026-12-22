@@ -910,7 +910,8 @@ impl Replica {
         if (inbox.sheets || renamed) && moved.is_empty() {
             let names = sheet_names(&self.ids, wb);
             let book_now = book(&names, |id| self.lines.get(id));
-            applied.macros |= fields_from_doc((&doc, &self.link.media), wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys, &mut self.kept));
+            applied.macros |=
+                fields_from_doc((&doc, &self.link.media), wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys, &mut self.kept));
             applied.structure = true;
         }
         let read_whole: HashSet<&String> = loaded.iter().chain(moved.keys()).collect();
