@@ -72,9 +72,7 @@ fn setup(rng: &mut Rng) -> Vec<(&'static str, Json)> {
     out
 }
 
-/// The extent of a shape or chart that moves and sizes with its cells follows only the lines the
-/// editor's own session knew of, which is the one limit that stays last-writer-wins, and says so.
-/// Names the engine gives a column added to a table, in the order the edits were made.
+/// Strips the number from `ColumnN`: the engine numbers the columns added to a table in edit order.
 fn names(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -85,6 +83,8 @@ fn names(text: &str) -> String {
     out + rest
 }
 
+/// Whether only the size of an object that sizes with its cells differs, which stays
+/// last-writer-wins, or the number of a `ColumnN`.
 fn only_extent(difference: &str) -> bool {
     let strip = |text: &str| {
         let mut out = String::new();

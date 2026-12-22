@@ -921,15 +921,13 @@ impl Replica {
                 continue;
             }
             let Some(si) = self.index_of(wb, id) else { continue };
-            let mut crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
-            let kept = {
+            let read = {
                 let names = sheet_names(&self.ids, wb);
                 let book = book(&names, |i| self.lines.get(i));
-                book.sheets.iter().find(|s| s.id == id.as_str()).map(|host| decode_whole(&mut crdt, host, &book))
+                book.sheets.iter().find(|s| s.id == id.as_str()).map(|host| sheet_fields(&doc, &self.link.media, (host, &book)))
             };
-            if let Some(kept) = kept {
-                self.kept.insert(id.clone(), kept);
-            }
+            let Some((crdt, _, kept)) = read else { continue };
+            self.kept.insert(id.clone(), kept);
             wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &rest, &crdt));
             applied.structure = true;
         }
@@ -1485,7 +1483,7 @@ impl Replica {
                     });
                     known.insert(field, now);
                 }
-                self.kept.insert(id.clone(), encode_kept(&json, host, &book, true));
+                self.kept.insert(id.clone(), encode_kept(&json, host, &book));
                 let mut w = Blocks::new(doc, &self.link.media, schema::attached_root(id), &mut self.pending.writes, Some(&mut self.journal));
                 for field in SHEET_ATTACHED.iter().copied().filter(|f| keys.contains(f)) {
                     loro(blocks::write_attached(&mut w, field, host, (old_json.get(field), json.get(field)), |at| forward(at, sheet_edits)))?;
@@ -1788,9 +1786,9 @@ fn decode_whole(crdt: &mut Fields, host: &SheetLines<'_>, book: &Book<'_>) -> us
     kept
 }
 
-fn encode_kept(json: &Fields, host: &SheetLines<'_>, book: &Book<'_>, lists: bool) -> usize {
+fn encode_kept(json: &Fields, host: &SheetLines<'_>, book: &Book<'_>) -> usize {
     let mut kept = 0;
-    for field in SHEET_LISTS.iter().copied().filter(|_| lists).chain(ranges::WHOLE.iter().copied()) {
+    for field in SHEET_LISTS.iter().copied().chain(ranges::WHOLE.iter().copied()) {
         let Some(v) = json.get(field) else { continue };
         let mut v = v.clone();
         let mut walk = Walk::new(Dir::Encode, Some(host), book);

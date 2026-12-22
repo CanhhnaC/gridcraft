@@ -415,6 +415,26 @@ fn rows_inserted_after_a_rule_was_seen_say_nothing() {
 }
 
 #[test]
+fn a_sheet_setting_that_arrives_after_the_rows_tells_as_one_before_them_does() {
+    for setting_first in [true, false] {
+        let mut p = room(3);
+        shape(&mut p[0], "B5");
+        exchange(&mut p);
+        quiet(&mut p);
+        p[1].run("home.insertRows", json!({"rows": "1"})).unwrap();
+        p[2].run("sheet.tabColor", json!({"color": "#FF0000"})).unwrap();
+        let mut updates = [p[1].take().expect("the rows"), p[2].take().expect("the setting")];
+        if setting_first {
+            updates.reverse();
+        }
+        for u in &updates {
+            p[0].receive(u);
+        }
+        assert_eq!(told(&mut p[0]), vec![RANGES_MAY_BE_OFF.to_string()], "setting first: {setting_first}");
+    }
+}
+
+#[test]
 fn a_sort_while_someone_types_in_the_range_tells_them() {
     let mut p = room(2);
     p[0].run("range.setValues", json!({"range": "A1", "values": [[5], [3], [9], [1]]})).unwrap();

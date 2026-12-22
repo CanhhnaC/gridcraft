@@ -19,8 +19,8 @@
 //! Reading gives each place the position its lines have now. A deleted line moves a range end in to
 //! the next line that shows (a range left with none is gone), as the engine's own delete does; an
 //! anchor or a pivot's corner collapses onto the line that takes the place; a sparkline's cell, and a
-//! name or a rule left without a range, go away with their line, and come back with it. What cannot be
-//! named by id stays as written ([`Walk::kept`] counts it): a text that is not what printing it gives,
+//! rule left without a range, go away with their line, and come back with it; a name whose lines are
+//! gone reads as `#REF!`. What cannot be named by id stays as written ([`Walk::kept`] counts it): a text that is not what printing it gives,
 //! a span of sheets, another workbook, a place beyond the lines the room has.
 //! A floating object that moves and sizes with its cells keeps the size it was written with, so that
 //! size, too, counts as kept.

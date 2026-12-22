@@ -48,7 +48,7 @@ use crate::undo::{Journal, raw_string, untag};
 pub(crate) struct Entry {
     pub key: String,
     pub z: f64,
-    /// The entry as the document holds it, ids and all (lists only).
+    /// The entry with its ranges by line id, as the document keeps them (lists only).
     pub enc: Json,
 }
 

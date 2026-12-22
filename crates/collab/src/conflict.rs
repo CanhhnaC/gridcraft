@@ -1,6 +1,6 @@
 //! What a replica tells its person when two changes made at once didn't both land as their authors
 //! meant: the document kept someone else's version of a block this replica wrote, a
-//! sheet's objects hold a position no line id can name while its rows or columns moved, or
+//! sheet's objects hold a position or a size no line id can name while its rows or columns moved, or
 //! cells were sorted or moved while this replica typed on the sheet.
 //!
 //! "At the same time" is read from the document's history: a change saw another when the other is
@@ -25,7 +25,7 @@ pub enum Notice {
     /// other definition was kept.
     NameReplaced,
     /// Rows or columns were inserted or deleted on a sheet while someone changed its objects or
-    /// settings, and a position in those couldn't be kept by line id: it may point at the old place.
+    /// settings, and a position or a size in those couldn't be kept by line id: it may be the old one.
     RangesMayBeOff,
     /// Someone sorted or moved cells on a sheet this person was typing on at the same time.
     CellsMoved,
