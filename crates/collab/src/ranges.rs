@@ -231,8 +231,8 @@ impl<'a> Walk<'a> {
                     let (first, form) = form.split_once('|')?;
                     let (row, col) = first.split_once(',')?;
                     let to = self.top_left.map_or(Rehost::default(), |(r, c)| Rehost {
-                        row: Some(r).filter(|_| index(h.rows, row) != Some(r)),
-                        col: Some(c).filter(|_| index(h.cols, col) != Some(c)),
+                        row: (index(h.rows, row) != Some(r)).then_some(r),
+                        col: (index(h.cols, col) != Some(c)).then_some(c),
                     });
                     formula::decode_at(form, h, self.book, to)
                 });
