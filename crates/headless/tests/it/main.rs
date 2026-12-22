@@ -114,7 +114,7 @@ fn a_chart_sheet_goes_through_the_room_and_only_what_stays_behind_is_said() {
     let names: Vec<_> = back.preserved.iter().flat_map(|p| &p.sheets).map(|s| s.name.as_str()).collect();
     assert_eq!(names, ["Chart1"]);
 
-    kept.package_rels.push(PreservedRel {
+    kept.rels.push(PreservedRel {
         id: "custom1".into(),
         rel_type: office("customXml"),
         target: "customXml/item1.xml".into(),
