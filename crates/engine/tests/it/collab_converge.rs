@@ -25,12 +25,16 @@ use crate::collab_room::Peer;
 
 /// SplitMix64. With `volatile` the formulas it writes may be volatile: their results, and those of
 /// every formula reading them, legitimately differ between sessions.
-struct Rng {
+pub(crate) struct Rng {
     state: u64,
     volatile: bool,
 }
 
 impl Rng {
+    pub(crate) fn seeded(seed: u64) -> Rng {
+        Rng { state: seed.wrapping_mul(0xA24B_AED4_963E_E407) ^ 0xC0_11AB, volatile: false }
+    }
+
     fn next(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.state;
@@ -39,7 +43,7 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    fn below(&mut self, n: usize) -> usize {
+    pub(crate) fn below(&mut self, n: usize) -> usize {
         if n == 0 { 0 } else { (self.next() % n as u64) as usize }
     }
 
@@ -48,7 +52,7 @@ impl Rng {
     }
 }
 
-fn env(name: &str) -> Option<u64> {
+pub(crate) fn env(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.parse().ok())
 }
 

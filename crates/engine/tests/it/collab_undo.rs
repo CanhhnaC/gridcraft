@@ -2,6 +2,7 @@ use gridcraft_engine::collab::{READ_ONLY, View};
 use gridcraft_engine::core::{CellRef, Value};
 use serde_json::json;
 
+use crate::collab_converge::{Rng, env};
 use crate::collab_room::{Peer, exchange, settle};
 
 fn room(n: usize) -> Vec<Peer> {
@@ -272,4 +273,161 @@ fn a_new_step_ends_what_redo_could_give_back() {
     let err = p[0].run("edit.redo", json!({})).unwrap_err();
     assert!(err.contains("nothing to redo"), "{err}");
     assert!(gridcraft_engine::cmd::can_redo(&p[0].s).is_err());
+}
+
+/// Two people edit the same cells and rows without hearing from each other, each undoes all of
+/// it, and only then do they exchange. Both workbooks end equal; a cell only one of them touched
+/// is as it was, its style included; a cell both touched holds what it held or what one of them
+/// wrote there, never a value from elsewhere. Every seed runs with the seeder's peer id below the
+/// joiner's and above it.
+///
+/// - `GRIDCRAFT_COLLAB_UNDO_SEEDS=1000`: run more seeds (default 24).
+/// - `GRIDCRAFT_COLLAB_UNDO_SEED=17`: replay one seed.
+#[test]
+fn both_undoing_everything_unheard_gives_back_the_workbook() {
+    let seeds: Vec<u64> = match env("GRIDCRAFT_COLLAB_UNDO_SEED") {
+        Some(seed) => vec![seed],
+        None => (0..env("GRIDCRAFT_COLLAB_UNDO_SEEDS").unwrap_or(24)).collect(),
+    };
+    let (mut both_touched, mut both_kept_a_write) = (0, 0);
+    for seed in seeds {
+        for ids in [(1, 2), (2, 1)] {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo_everything(&mut Rng::seeded(seed), ids)));
+            match outcome {
+                Ok((both, kept)) => {
+                    both_touched += both;
+                    both_kept_a_write += kept;
+                }
+                Err(e) => {
+                    let why = e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default();
+                    panic!(
+                        "seed {seed}, peer ids {ids:?}: {why}\n  replay: GRIDCRAFT_COLLAB_UNDO_SEED={seed} cargo test -p gridcraft-engine --test it both_undoing"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("cells both touched: {both_touched}, of which kept one of their writes: {both_kept_a_write}");
+    assert!(both_touched > 0, "the two never touched the same cell");
+}
+
+const ROWS: u32 = 12;
+const COLS: u32 = 4;
+
+/// One run; returns how many cells both people touched, and how many of those ended with one of
+/// their writes.
+fn undo_everything(rng: &mut Rng, (seeder, joiner): (u64, u64)) -> (usize, usize) {
+    use gridcraft_engine::collab::Link;
+    use gridcraft_engine::model::{Style, StyleId};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut s = gridcraft_engine::Session::new();
+    s.collab_verify = true;
+    s.new_workbook();
+    let values: Vec<Vec<serde_json::Value>> =
+        (1..=10).map(|r| (0..COLS).map(|c| if c % 2 == 0 { json!(format!("r{r}c{c}")) } else { json!(r * 10 + c) }).collect()).collect();
+    s.execute("range.setValues", json!({"range": "A1", "values": values})).unwrap();
+    s.execute("home.bold", json!({"range": "A1:D1", "on": true})).unwrap();
+    s.execute("home.fillColor", json!({"range": "B2:B10", "color": "#00B050"})).unwrap();
+    let link = Link::new();
+    link.doc().set_peer_id(seeder).unwrap();
+    s.collab_seed(link.clone()).unwrap();
+    let doc = s.doc().unwrap().uid;
+    let ann = Peer { s, doc, link };
+    ann.take();
+    let link = Link::new();
+    link.import(&ann.snapshot()).unwrap();
+    link.doc().set_peer_id(joiner).unwrap();
+    let mut s = gridcraft_engine::Session::new();
+    s.collab_verify = true;
+    let i = s.collab_join(link.clone(), "Room").unwrap();
+    let doc = s.documents()[i].uid;
+    let bob = Peer { s, doc, link };
+
+    let cell_of = |p: &Peer, row: u32, col: u32| -> (Value, Style) {
+        let wb = p.wb();
+        let c = wb.sheet(0).and_then(|s| s.cells.get(CellRef::new(row, col)));
+        (c.map(|c| c.value.clone()).unwrap_or(Value::Empty), wb.styles.get(c.map_or(StyleId::DEFAULT, |c| c.style)).clone())
+    };
+    let original: BTreeMap<(u32, u32), (Value, Style)> =
+        (0..ROWS).flat_map(|r| (0..COLS).map(move |c| (r, c))).map(|(r, c)| ((r, c), cell_of(&ann, r, c))).collect();
+
+    // Each person's rows as they see them: the original row each shows, or none for one they inserted.
+    let mut peers = vec![ann, bob];
+    let mut touched: [BTreeSet<(u32, u32)>; 2] = Default::default();
+    let mut written: BTreeMap<(u32, u32), Vec<Value>> = BTreeMap::new();
+    for (who, p) in peers.iter_mut().enumerate() {
+        let mut lines: Vec<Option<u32>> = (0..ROWS + 6).map(Some).collect();
+        for step in 0..3 + rng.below(6) {
+            let row = rng.below(ROWS as usize - 1) as u32;
+            let col = rng.below(COLS as usize) as u32;
+            let a1 = CellRef::new(row, col).a1();
+            let orig = lines[row as usize];
+            match rng.below(6) {
+                0 | 1 => {
+                    let text = format!("{}{step}", ["ann", "bob"][who]);
+                    p.run("cell.set", json!({"cell": a1, "input": text})).unwrap();
+                    if let Some(o) = orig {
+                        written.entry((o, col)).or_default().push(Value::Text(text.into()));
+                    }
+                }
+                2 => {
+                    p.run(["edit.clearContents", "edit.clearAll"][rng.below(2)], json!({"range": a1})).unwrap();
+                }
+                3 => {
+                    p.run("home.bold", json!({"range": a1, "on": true})).unwrap();
+                }
+                4 => {
+                    p.run("home.insertRows", json!({"rows": format!("{0}:{0}", row + 1)})).unwrap();
+                    lines.insert(row as usize, None);
+                    continue;
+                }
+                _ => {
+                    p.run("home.deleteRows", json!({"rows": format!("{0}:{0}", row + 1)})).unwrap();
+                    if let Some(o) = lines.remove(row as usize) {
+                        touched[who].extend((0..COLS).map(|c| (o, c)));
+                    }
+                    continue;
+                }
+            }
+            if let Some(o) = orig {
+                touched[who].insert((o, col));
+            }
+        }
+        let mut undone = 0;
+        let last = loop {
+            match p.run("edit.undo", json!({})) {
+                Ok(_) => undone += 1,
+                Err(e) => break e,
+            }
+            assert!(undone < 100, "undo never ran out");
+        };
+        assert!(last.contains("nothing to undo"), "undo stopped early: {last}");
+        for r in 0..ROWS {
+            for c in 0..COLS {
+                assert_eq!(cell_of(p, r, c), original[&(r, c)], "{} undid all of their own at {}", ["ann", "bob"][who], CellRef::new(r, c).a1());
+            }
+        }
+    }
+    settle(&mut peers);
+    same(&peers);
+
+    let (mut both, mut kept) = (0, 0);
+    for (&(r, c), (value, style)) in &original {
+        let at = CellRef::new(r, c).a1();
+        let (now, now_style) = cell_of(&peers[0], r, c);
+        if touched[0].contains(&(r, c)) && touched[1].contains(&(r, c)) {
+            let theirs = written.get(&(r, c)).map_or(&[][..], Vec::as_slice);
+            assert!(now == *value || theirs.contains(&now), "{at}: {now:?} is neither what it held ({value:?}) nor a write there ({theirs:?})");
+            both += 1;
+            kept += usize::from(now != *value);
+        } else {
+            assert_eq!((&now, &now_style), (value, style), "{at}: one person's undone edit did not give the cell back");
+        }
+    }
+    let sheet = peers[0].wb().sheet(0).unwrap();
+    for (at, cell) in sheet.cells.iter() {
+        assert!(at.row < ROWS && at.col < COLS || cell.value == Value::Empty, "{}: {:?} appeared outside the edited cells", at.a1(), cell.value);
+    }
+    (both, kept)
 }
