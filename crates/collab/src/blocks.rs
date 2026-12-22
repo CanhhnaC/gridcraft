@@ -318,26 +318,28 @@ fn order(kept: &[Option<f64>]) -> Vec<f64> {
     z
 }
 
+/// Which places are in the longest run that grows, the earliest such run when several are as long.
+/// `ends[l]` holds the places a run of `l + 1` can end at: their values never grow along it, so
+/// both searches can halve it.
 fn increasing(places: &[Option<f64>]) -> Vec<bool> {
-    let n = places.len();
-    let mut best: Vec<(usize, Option<usize>)> = vec![(0, None); n];
-    for j in 0..n {
-        let Some(v) = places[j] else { continue };
-        best[j] = (1, None);
-        for i in 0..j {
-            if let Some(u) = places[i]
-                && u < v
-                && best[i].0 + 1 > best[j].0
-            {
-                best[j] = (best[i].0 + 1, Some(i));
-            }
+    let mut ends: Vec<Vec<(f64, usize)>> = Vec::new();
+    let mut before: Vec<Option<usize>> = vec![None; places.len()];
+    for (j, v) in places.iter().enumerate() {
+        let Some(v) = v.filter(|v| !v.is_nan()) else { continue };
+        let l = ends.partition_point(|run| run.last().is_some_and(|(u, _)| *u < v));
+        if let Some(shorter) = l.checked_sub(1).map(|l| &ends[l]) {
+            before[j] = shorter.get(shorter.partition_point(|(u, _)| *u >= v)).map(|(_, i)| *i);
         }
+        if l == ends.len() {
+            ends.push(Vec::new());
+        }
+        ends[l].push((v, j));
     }
-    let mut stays = vec![false; n];
-    let mut at = (0..n).filter(|j| places[*j].is_some()).max_by_key(|j| (best[*j].0, std::cmp::Reverse(*j)));
+    let mut stays = vec![false; places.len()];
+    let mut at = ends.last().and_then(|run| run.first()).map(|(_, j)| *j);
     while let Some(j) = at {
         stays[j] = true;
-        at = best[j].1;
+        at = before[j];
     }
     stays
 }
@@ -573,6 +575,38 @@ mod tests {
     fn a_long_list_whose_every_range_moved_keeps_its_keys_by_place() {
         let list = |shift: usize| -> Vec<Json> { (0..20_000).map(|n| Json::from(format!("A{}", 2 * n + shift))).collect() };
         assert_eq!(matched(&list(0), &list(1)), (0..20_000).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_run_that_stays_is_the_one_a_pairwise_search_finds() {
+        fn pairwise(places: &[Option<f64>]) -> Vec<bool> {
+            let mut best: Vec<(usize, Option<usize>)> = vec![(0, None); places.len()];
+            for j in 0..places.len() {
+                let Some(v) = places[j] else { continue };
+                best[j] = (1, None);
+                for i in 0..j {
+                    if places[i].is_some_and(|u| u < v) && best[i].0 + 1 > best[j].0 {
+                        best[j] = (best[i].0 + 1, Some(i));
+                    }
+                }
+            }
+            let mut stays = vec![false; places.len()];
+            let mut at = (0..places.len()).filter(|j| places[*j].is_some()).max_by_key(|j| (best[*j].0, std::cmp::Reverse(*j)));
+            while let Some(j) = at {
+                stays[j] = true;
+                at = best[j].1;
+            }
+            stays
+        }
+        let mut state = 1u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for _ in 0..5_000 {
+            let places: Vec<_> = (0..below(12)).map(|_| Some(below(9)).filter(|v| *v > 0).map(|v| v as f64)).collect();
+            assert_eq!(increasing(&places), pairwise(&places), "{places:?}");
+        }
     }
 
     #[test]
