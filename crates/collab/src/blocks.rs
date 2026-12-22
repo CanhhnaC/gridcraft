@@ -36,9 +36,9 @@ use gridcraft_model::{Sheet, Workbook};
 use loro::{LoroDoc, LoroError, LoroMap, LoroValue, ValueOrContainer};
 use serde_json::{Map, Value as Json};
 
-use crate::fields::{Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
+use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
 use crate::formula::{Book, SheetLines};
-use crate::media::Media;
+use crate::media::{self, Media};
 use crate::ranges::{self, Dir, Walk};
 use crate::replica::lock;
 use crate::schema;
@@ -58,6 +58,12 @@ pub(crate) type ListKeys = HashMap<&'static str, Vec<Entry>>;
 /// overlaps one before it: two people merged there at once. The next change of the sheet's merged
 /// areas removes them.
 pub(crate) const SHADOWED: &str = "shadowed merges";
+
+/// The key in [`ListKeys`] of the merged areas that deleted lines left with one cell. The document
+/// keeps them so that they return with their lines. A line inserted beside that cell can land
+/// inside such an area and give it two cells again; whoever inserts it takes the area out
+/// ([`grown_back`]).
+pub(crate) const COLLAPSED: &str = "collapsed merges";
 
 pub(crate) struct Blocks<'a> {
     pub root: String,
@@ -146,6 +152,17 @@ fn read_block(text: &str) -> Option<(f64, Json)> {
     Some((z, block.remove("v")?))
 }
 
+/// [`fields::reads`] of a sheet's entry as the document holds it, a picture without its bytes.
+fn reads(field: &str, v: &mut Json) -> bool {
+    let data = match v.get_mut("data") {
+        Some(Json::String(data)) if media::PICTURES.contains(&field) && media::holds(data) => std::mem::take(data),
+        _ => return fields::reads(field, v),
+    };
+    let reads = fields::reads(field, v);
+    v["data"] = Json::String(data);
+    reads
+}
+
 fn sorted(mut found: Vec<(f64, String, Json, Json)>) -> (Vec<Json>, Vec<Entry>) {
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     found.into_iter().map(|(z, key, v, enc)| (v, Entry { key, z, enc })).unzip()
@@ -153,21 +170,31 @@ fn sorted(mut found: Vec<(f64, String, Json, Json)>) -> (Vec<Json>, Vec<Entry>) 
 
 pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>, book: &Book<'_>) -> (Fields, ListKeys, usize) {
     let mut found: HashMap<&'static str, Vec<(f64, String, Json, Json)>> = HashMap::new();
+    let mut collapsed: Vec<Entry> = Vec::new();
     let mut media = lock(media);
     let id = host.id;
-    let mut kept = 0;
+    let mut blocks: Vec<(&'static str, String, f64, Json)> = Vec::new();
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        if let Some((z, mut v)) = read_block(untag(&text)) {
-            let enc = media.resolved((id, field), v.clone());
-            let mut walk = Walk::new(Dir::Decode, Some(host), book);
-            let alive = walk.entry(field, &mut v);
-            kept += walk.kept;
-            if alive {
-                found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v), enc));
-            }
+        if let Some((z, v)) = read_block(untag(&text)) {
+            blocks.push((field, k.to_string(), z, v));
         }
     });
+    // Every replica has to stop filling in table columns at the same block.
+    blocks.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+    let mut walk = Walk::new(Dir::Decode, Some(host), book);
+    for (field, key, z, mut v) in blocks {
+        let enc = media.resolved((id, field), v.clone());
+        if walk.entry(field, &mut v) {
+            if !reads(field, &mut v) {
+                continue;
+            }
+            found.entry(field).or_default().push((z, key, media.resolved((id, field), v), enc));
+        } else if field == "merges" && ranges::range_pos(&v).is_some() {
+            collapsed.push(Entry { key, z, enc });
+        }
+    }
+    let kept = walk.kept;
     let mut fields = Fields::new();
     let mut keys = ListKeys::new();
     for (field, entries) in found {
@@ -178,7 +205,16 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<
         fields.insert(field.to_string(), Json::Array(values));
         keys.insert(field, entries);
     }
+    if !collapsed.is_empty() {
+        keys.insert(COLLAPSED, collapsed);
+    }
     (fields, keys, kept)
+}
+
+/// Splits the [`COLLAPSED`] areas into those that have more than one cell on the lines of `host`
+/// and those that still have not.
+pub(crate) fn grown_back(collapsed: Vec<Entry>, host: &SheetLines<'_>, book: &Book<'_>) -> (Vec<Entry>, Vec<Entry>) {
+    collapsed.into_iter().partition(|e| Walk::new(Dir::Decode, Some(host), book).entry("merges", &mut e.enc.clone()))
 }
 
 type Area = ((u32, u32), (u32, u32));
@@ -459,9 +495,12 @@ pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLi
     doc.get_map(&*schema::attached_root(lines.id)).for_each(|key, value| {
         let (Some((field, cell)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_ATTACHED), value) else { return };
         let Some((row, col)) = schema::parse_cell_key(cell) else { return };
-        let (Some(r), Some(c), Ok(v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(untag(&text))) else {
+        let (Some(r), Some(c), Ok(mut v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(untag(&text))) else {
             return;
         };
+        if !reads(field, &mut v) {
+            return;
+        }
         found.entry(field).or_default().push((CellRef::new(r, c), media.resolved((lines.id, field), v)));
     });
     found.into_iter().filter_map(|(field, entries)| Some((field.to_string(), attached_json(field, entries)?))).collect()
@@ -566,7 +605,9 @@ pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String], book: &Book<'_>) -
                 None => *slot = Json::Null,
             }
         }
-        found.push((z, key.to_string(), v, enc));
+        if fields::reads(NAMES_FIELD, &v) {
+            found.push((z, key.to_string(), v, enc));
+        }
     });
     let (values, entries) = sorted(found);
     ((!values.is_empty()).then_some(Json::Array(values)), entries)

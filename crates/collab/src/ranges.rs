@@ -46,6 +46,11 @@ const MARK: char = '\u{1}';
 /// After [`MARK`]: a text that itself starts with the mark, as it was.
 const PLAIN: char = 'x';
 
+/// The most table columns one reading of a sheet fills in for lines the tables' blocks do not name.
+/// A block of a few hundred bytes can span every column of the sheet, and a sheet can hold many. A
+/// table past the limit keeps the columns its block has.
+const FILLED_COLUMNS: usize = 1024;
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Dir {
     Encode,
@@ -62,6 +67,8 @@ pub(crate) struct Walk<'a> {
     dead: bool,
     /// The top left cell of the ranges of the rule being walked, which its formulas are written for.
     top_left: Option<(u32, u32)>,
+    /// What is left of [`FILLED_COLUMNS`].
+    fill: usize,
 }
 
 fn pos(v: &Json) -> Option<(u32, u32)> {
@@ -109,7 +116,7 @@ fn key(axis: &Axis, index: u32) -> Option<String> {
 
 impl<'a> Walk<'a> {
     pub fn new(dir: Dir, host: Option<&'a SheetLines<'a>>, book: &'a Book<'a>) -> Walk<'a> {
-        Walk { dir, host, book, kept: 0, dead: false, top_left: None }
+        Walk { dir, host, book, kept: 0, dead: false, top_left: None, fill: FILLED_COLUMNS }
     }
 
     fn cell(&mut self, v: &mut Json, collapse: bool) {
@@ -379,6 +386,11 @@ impl<'a> Walk<'a> {
                 let keys = o
                     .get("range")
                     .and_then(range_pos)
+                    .filter(|((_, c0), (_, c1))| {
+                        // A table with more or fewer columns than its range has nothing to match lines to.
+                        let columns = o.get("columns").and_then(Json::as_array).map_or(0, Vec::len);
+                        c0 <= c1 && (c1 - c0) as usize + 1 == columns
+                    })
                     .and_then(|((_, c0), (_, c1))| (c0..=c1).map(|c| key(host.cols, c)).collect::<Option<Vec<_>>>());
                 if let Some(keys) = keys {
                     o.insert("col_keys".to_string(), Json::from(keys));
@@ -388,7 +400,7 @@ impl<'a> Walk<'a> {
                 let keys: Option<Vec<String>> = o.remove("col_keys").and_then(|k| serde_json::from_value(k).ok());
                 self.range_at(v, "range", false);
                 if let (Some(keys), false) = (keys, self.dead) {
-                    reconcile_columns(v, &keys, host);
+                    reconcile_columns(v, &keys, host, &mut self.fill);
                 }
                 return;
             }
@@ -481,18 +493,23 @@ impl<'a> Walk<'a> {
     }
 }
 
-fn reconcile_columns(v: &mut Json, keys: &[String], host: &SheetLines<'_>) {
+fn reconcile_columns(v: &mut Json, keys: &[String], host: &SheetLines<'_>, fill: &mut usize) {
     let Some(((_, c0), (_, c1))) = v.get("range").and_then(range_pos) else { return };
     let Some(Json::Array(columns)) = v.get("columns").cloned() else { return };
     if columns.len() != keys.len() || keys.is_empty() || c0 > c1 || c1 >= MAX_COLS {
         return;
     }
+    if (c1 - c0 + 1) as usize > keys.len() + *fill {
+        return;
+    }
     let at: HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
-    let mut out: Vec<Json> = Vec::new();
+    let lines: Vec<Option<usize>> = (c0..=c1).map(|c| at.get(key(host.cols, c)?.as_str()).copied()).collect();
+    let Some(left) = fill.checked_sub(lines.iter().filter(|was| was.is_none()).count()) else { return };
+    *fill = left;
+    let mut out: Vec<Json> = Vec::with_capacity(lines.len());
     let mut named: HashSet<String> = columns.iter().filter_map(|c| c.get("name")?.as_str().map(str::to_lowercase)).collect();
     let mut n = columns.len();
-    for c in c0..=c1 {
-        let was = key(host.cols, c).and_then(|k| at.get(k.as_str()).copied());
+    for was in lines {
         match was {
             Some(i) => out.push(columns[i].clone()),
             None => {

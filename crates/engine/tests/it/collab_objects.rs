@@ -1,5 +1,6 @@
 use gridcraft_core::RangeRef;
 use gridcraft_engine::UiRequest;
+use gridcraft_engine::collab::loro::LoroMap;
 use gridcraft_engine::collab::{CELLS_MOVED, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
 use gridcraft_engine::core::CellRef;
 use serde_json::{Value as Json, json};
@@ -526,6 +527,54 @@ fn merges_made_at_once_on_the_same_cells_keep_one_and_tell_the_other() {
 }
 
 #[test]
+fn a_merge_left_with_one_cell_does_not_grow_back_over_an_inserted_line() {
+    let merges = |p: &Peer| p.wb().sheets[0].merges.iter().map(RangeRef::a1).collect::<Vec<_>>();
+    let none = Vec::<String>::new();
+    let alike = |p: &[Peer], want: &[String]| {
+        same(p);
+        assert_eq!(merges(&p[0]), want);
+        assert_eq!(merges(&Peer::join(&p[0].snapshot())), want);
+    };
+    for (range, delete, insert, lines) in [
+        ("A2:A3", "home.deleteRows", "home.insertRows", json!({"rows": "3"})),
+        ("A2:B2", "home.deleteColumns", "home.insertColumns", json!({"cols": "B"})),
+    ] {
+        let mut p = room(2);
+        p[0].run("home.mergeCenter", json!({"range": range})).unwrap();
+        exchange(&mut p);
+        p[0].run(delete, lines.clone()).unwrap();
+        exchange(&mut p);
+        alike(&p, &none);
+        p[0].run(insert, lines.clone()).unwrap();
+        exchange(&mut p);
+        alike(&p, &none);
+        for want in [&none[..], &[range.to_string()]] {
+            p[0].run("edit.undo", json!({})).unwrap();
+            exchange(&mut p);
+            alike(&p, want);
+        }
+        // The other person inserts the line.
+        p[0].run(delete, lines.clone()).unwrap();
+        exchange(&mut p);
+        p[1].run(insert, lines).unwrap();
+        exchange(&mut p);
+        alike(&p, &none);
+    }
+
+    // Two people leave it with one cell between them, so neither saw it go.
+    let mut p = room(2);
+    p[0].run("home.mergeCenter", json!({"range": "A2:A4"})).unwrap();
+    exchange(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "3"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "4"})).unwrap();
+    exchange(&mut p);
+    alike(&p, &none);
+    p[0].run("home.insertRows", json!({"rows": "3"})).unwrap();
+    exchange(&mut p);
+    alike(&p, &none);
+}
+
+#[test]
 fn a_text_that_starts_with_the_mark_reads_back_as_typed() {
     let mut p = room(2);
     let text = "\u{1}f1|!c0,0,0|\u{1}";
@@ -536,13 +585,9 @@ fn a_text_that_starts_with_the_mark_reads_back_as_typed() {
     assert!(p[1].wb().sheets[0].validations[0].f1.contains('\u{1}'));
 }
 
-#[test]
-fn a_table_block_that_runs_past_the_sheet_is_not_filled_in() {
-    let mut p = room(2);
-    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
-    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
-    exchange(&mut p);
-    let doc = p[1].link.doc().clone();
+/// The first sheet's objects, and the key and block of a table among them.
+fn table_block(p: &Peer) -> (LoroMap, String, Json) {
+    let doc = p.link.doc().clone();
     let sheet = doc.get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).expect("a sheet");
     let map = doc.get_map(format!("objects:{}", *sheet));
     let mut found = None;
@@ -552,7 +597,17 @@ fn a_table_block_that_runs_past_the_sheet_is_not_filled_in() {
         }
     });
     let (key, raw) = found.expect("a table");
-    let mut block: Json = serde_json::from_str(&raw[raw.find('{').expect("json")..]).unwrap();
+    (map, key, serde_json::from_str(&raw[raw.find('{').expect("json")..]).unwrap())
+}
+
+#[test]
+fn a_table_block_that_runs_past_the_sheet_is_not_filled_in() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let doc = p[1].link.doc().clone();
+    let (map, key, mut block) = table_block(&p[1]);
     for (end, keys) in [(4_000_000_000u32, json!([])), (4_000_000_000, json!(["0"])), (100_000, json!([]))] {
         block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": end}});
         block["v"]["columns"] = Json::from(vec![json!({"name": "h", "totals": "None"}); keys.as_array().map_or(0, Vec::len)]);
@@ -565,6 +620,55 @@ fn a_table_block_that_runs_past_the_sheet_is_not_filled_in() {
         let columns = p[0].wb().sheets[0].tables.first().map_or(0, |t| t.columns.len());
         assert!(columns <= 2, "{columns}");
     }
+}
+
+#[test]
+fn an_entry_that_does_not_read_leaves_the_others_of_its_kind() {
+    let mut p = room(2);
+    p[0].run("home.conditionalFormat", rule("A1:A3", "=A1>4")).unwrap();
+    p[0].run("formulas.defineName", json!({"name": "N", "refersTo": "=Sheet1!$A$1", "scope": "Workbook"})).unwrap();
+    p[0].run("insert.table", json!({"range": "C1:D3", "header": true})).unwrap();
+    exchange(&mut p);
+    let doc = p[1].link.doc().clone();
+    let (map, ..) = table_block(&p[1]);
+    let part = json!({"v": {}, "z": 1.0}).to_string();
+    for field in ["cond_formats", "merges", "images", "tables"] {
+        map.insert(&format!("{field}/zz.1"), part.as_str()).unwrap();
+    }
+    doc.get_map("names").insert("zz", part.as_str()).unwrap();
+    doc.commit();
+    let update = p[1].link.take_local().expect("an update");
+    p[0].receive(&update);
+    for q in [&p[0], &Peer::join(&p[0].snapshot())] {
+        let s = &q.wb().sheets[0];
+        assert_eq!((s.cond_formats.len(), s.tables.len(), q.wb().names.len()), (1, 1, 1));
+    }
+    p[0].run("home.conditionalFormat", rule("B1:B3", "=B1>4")).unwrap();
+    assert_eq!(Peer::join(&p[0].snapshot()).wb().sheets[0].cond_formats.len(), 2);
+}
+
+#[test]
+fn many_table_blocks_over_every_column_fill_in_a_bounded_number() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let (map, _, mut block) = table_block(&p[1]);
+    block["v"]["columns"] = json!([{"name": "h", "totals": "None"}]);
+    block["v"]["col_keys"] = json!(["x"]);
+    for i in 0..60 {
+        let end = if i < 30 { 99 } else { 16_383 };
+        block["v"]["id"] = json!(i + 10);
+        block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": end}});
+        map.insert(&format!("tables/z.{i}"), block.to_string()).unwrap();
+    }
+    p[1].link.doc().commit();
+    let update = p[1].link.take_local().expect("an update");
+    p[0].receive(&update);
+    let filled = |q: &Peer| q.wb().sheets[0].tables.iter().map(|t| t.columns.len()).sum::<usize>();
+    assert!((900..1200).contains(&filled(&p[0])), "{}", filled(&p[0]));
+    let late = Peer::join(&p[0].snapshot());
+    assert_eq!(View::of(p[0].wb()).difference(&View::of(late.wb())), None);
 }
 
 #[test]
