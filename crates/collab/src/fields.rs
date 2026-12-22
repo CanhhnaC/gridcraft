@@ -1,0 +1,455 @@
+//! What co-editing does with each field of a [`Sheet`] and a [`Workbook`]. Every field is named
+//! here, in patterns and struct literals without `..`, so a field added upstream stops the build
+//! until it is given a place:
+//!
+//! - *mapped*: a sheet's name and cells, the workbook's sheets and styles have containers of their own;
+//! - *rest*: synced as the field's JSON under its serde name, last writer wins;
+//! - *view*: this window's view (active sheet, selection, scroll, zoom, view mode, formulas shown),
+//!   never synced;
+//! - *runtime*: not serialized (identity, caches, parts kept only for the file the workbook came
+//!   from); a replica keeps its own, and a replica that joins starts without them.
+
+use std::sync::Arc;
+
+use gridcraft_model::{CellStore, Sheet, StyleId, StyleTable, Workbook};
+use serde_json::{Map, Value as Json};
+
+use crate::styles::Styles;
+
+pub(crate) type Fields = Map<String, Json>;
+
+pub(crate) const SHEET_REST: &[&str] = &[
+    "cell_pictures",
+    "cols",
+    "rows",
+    "default_col_width",
+    "default_row_height",
+    "merges",
+    "freeze",
+    "tab_color",
+    "visibility",
+    "show_gridlines",
+    "show_headings",
+    "show_zeros",
+    "show_outline_symbols",
+    "summary_below",
+    "summary_right",
+    "right_to_left",
+    "cond_formats",
+    "validations",
+    "tables",
+    "autofilter",
+    "comments",
+    "hyperlinks",
+    "charts",
+    "images",
+    "shapes",
+    "sparklines",
+    "slicers",
+    "controls",
+    "pivots",
+    "protection",
+    "edit_ranges",
+    "print",
+];
+
+pub(crate) const WORKBOOK_REST: &[&str] = &[
+    "names",
+    "theme",
+    "date_system",
+    "calc",
+    "show_objects",
+    "remove_personal_info",
+    "view",
+    "props",
+    "protected_structure",
+    "structure_password",
+    "write_reservation",
+    "custom_lists",
+    "cell_styles",
+    "phonetics",
+    "vba_project",
+    "csv_delimiter",
+    "macros",
+    "text_defaults",
+    "chart_sheets",
+];
+
+fn same_arc<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[allow(clippy::cognitive_complexity)] // One exhaustive field list, so a new `Sheet` field stops the build here.
+pub(crate) fn sheet_changes(old: &Sheet, new: &Sheet) -> Vec<&'static str> {
+    let Sheet {
+        name: _,
+        uid: _,
+        file_id: _,
+        cells: _,
+        csv_min_columns: _,
+        cell_pictures,
+        spill: _,
+        spill_ranges: _,
+        cols,
+        rows,
+        default_col_width,
+        xlsx_default_col_width: _,
+        default_row_height,
+        merges,
+        freeze,
+        split_pane: _,
+        tab_color,
+        visibility,
+        show_gridlines,
+        show_headings,
+        show_formulas: _,
+        show_zeros,
+        show_outline_symbols,
+        summary_below,
+        summary_right,
+        right_to_left,
+        show_page_breaks: _,
+        zoom: _,
+        cond_formats,
+        validations,
+        tables,
+        autofilter,
+        comments,
+        hyperlinks,
+        charts,
+        images,
+        shapes,
+        sparklines,
+        slicers,
+        controls,
+        pivots,
+        protection,
+        edit_ranges,
+        print,
+        view_active: _,
+        view_top_left: _,
+        view: _,
+        view_zooms: _,
+        preserved: _,
+    } = new;
+    let mut out = Vec::new();
+    macro_rules! changed {
+        ($($field:ident),* $(,)?) => { $( if $field != &old.$field { out.push(stringify!($field)); } )* };
+    }
+    changed!(
+        cell_pictures,
+        cols,
+        rows,
+        default_col_width,
+        default_row_height,
+        merges,
+        freeze,
+        tab_color,
+        visibility,
+        show_gridlines,
+        show_headings,
+        show_zeros,
+        show_outline_symbols,
+        summary_below,
+        summary_right,
+        right_to_left,
+        cond_formats,
+        validations,
+        tables,
+        autofilter,
+        comments,
+        hyperlinks,
+        charts,
+        images,
+        shapes,
+        sparklines,
+        slicers,
+        controls,
+        pivots,
+        protection,
+        edit_ranges,
+        print,
+    );
+    out
+}
+
+pub(crate) fn workbook_changes(old: &Workbook, new: &Workbook) -> Vec<&'static str> {
+    let Workbook {
+        sheets: _,
+        names,
+        styles: _,
+        theme,
+        date_system,
+        calc,
+        show_objects,
+        remove_personal_info,
+        active_sheet: _,
+        view,
+        props,
+        protected_structure,
+        structure_password,
+        write_reservation,
+        custom_lists,
+        cell_styles,
+        preserved_table_styles: _,
+        phonetics,
+        vba_project,
+        csv_delimiter,
+        macros,
+        macros_read: _,
+        macros_unread: _,
+        text_defaults,
+        preserved,
+        dropped_model: _,
+        source_dir: _,
+        region: _,
+        source_path: _,
+    } = new;
+    let mut out = Vec::new();
+    macro_rules! changed {
+        ($($field:ident),* $(,)?) => { $( if $field != &old.$field { out.push(stringify!($field)); } )* };
+    }
+    changed!(
+        names,
+        theme,
+        date_system,
+        calc,
+        show_objects,
+        remove_personal_info,
+        view,
+        props,
+        protected_structure,
+        structure_password,
+        write_reservation,
+        custom_lists,
+        cell_styles,
+        phonetics,
+        csv_delimiter,
+        macros,
+        text_defaults,
+    );
+    if !same_arc(vba_project, &old.vba_project) {
+        out.push("vba_project");
+    }
+    if !same_arc(preserved, &old.preserved) {
+        out.push("chart_sheets");
+    }
+    out
+}
+
+/// The rest fields of a sheet as JSON, keyed by serde name; a field serde leaves out (an empty
+/// list) is absent. A row's or column's style is written by key, as cells name theirs.
+pub(crate) fn sheet_json(sheet: &Sheet, table: &StyleTable, styles: &mut Styles) -> Fields {
+    let mut out = sheet_fields(sheet);
+    for axis in ["cols", "rows"] {
+        if let Some(Json::Object(lines)) = out.get_mut(axis) {
+            for line in lines.values_mut() {
+                if let Some(style) = line.get_mut("style") {
+                    *style = match style.as_u64().and_then(|id| u32::try_from(id).ok()) {
+                        Some(id) => Json::String(styles.name(table, StyleId(id)).map(|n| n.key).unwrap_or_default()),
+                        None => Json::Null,
+                    };
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sheet_object(sheet: &Sheet) -> Fields {
+    object(serde_json::to_value(Sheet { cells: CellStore::new(), ..sheet.clone() }))
+}
+
+fn sheet_fields(sheet: &Sheet) -> Fields {
+    only(sheet_object(sheet), SHEET_REST)
+}
+
+fn workbook_object(wb: &Workbook) -> Fields {
+    object(serde_json::to_value(Workbook { sheets: Vec::new(), styles: StyleTable::default(), ..wb.clone() }))
+}
+
+pub(crate) fn workbook_json(wb: &Workbook) -> Fields {
+    only(workbook_object(wb), WORKBOOK_REST)
+}
+
+fn object(json: Result<Json, serde_json::Error>) -> Fields {
+    match json {
+        Ok(Json::Object(all)) => all,
+        _ => Fields::new(),
+    }
+}
+
+fn only(mut all: Fields, keys: &[&str]) -> Fields {
+    all.retain(|k, _| keys.contains(&k.as_str()));
+    all
+}
+
+/// `base` (a whole serialized object) with the JSON of `keys` taken from `crdt`; a key `crdt` lacks
+/// takes the field's serde default. A value that doesn't read takes `default`'s instead, so every
+/// replica reading the same document gets the same result whatever it held before.
+fn overlay<T: serde::de::DeserializeOwned>(base: Fields, keys: &[&str], crdt: &Fields, default: &Fields) -> Option<T> {
+    let put = |m: &mut Fields, k: &str, from: &Fields| match from.get(k) {
+        Some(v) => {
+            m.insert(k.to_string(), v.clone());
+        }
+        None => {
+            m.remove(k);
+        }
+    };
+    let mut all = base.clone();
+    for k in keys {
+        put(&mut all, k, crdt);
+    }
+    if let Ok(t) = serde_json::from_value(Json::Object(all)) {
+        return Some(t);
+    }
+    let mut kept = base;
+    for k in keys {
+        let mut trial = kept.clone();
+        put(&mut trial, k, crdt);
+        if serde_json::from_value::<T>(Json::Object(trial.clone())).is_ok() {
+            kept = trial;
+        } else {
+            put(&mut kept, k, default);
+        }
+    }
+    serde_json::from_value(Json::Object(kept)).ok()
+}
+
+fn intern_line_styles(fields: &mut Fields, table: &mut StyleTable, mut style: impl FnMut(&str) -> Option<gridcraft_model::Style>) {
+    for axis in ["cols", "rows"] {
+        if let Some(Json::Object(lines)) = fields.get_mut(axis) {
+            for line in lines.values_mut() {
+                if let Some(slot) = line.get_mut("style") {
+                    *slot = match slot.as_str() {
+                        Some("") => Json::from(0),
+                        Some(key) => Json::from(style(key).map_or(0, |s| table.intern(s).0)),
+                        None => Json::Null,
+                    };
+                }
+            }
+        }
+    }
+}
+
+/// `base` with the rest fields named in `keys` read from `crdt`; everything else of `base` stays,
+/// its name and cells included.
+#[allow(clippy::cognitive_complexity)] // One exhaustive field list, so a new `Sheet` field stops the build here.
+pub(crate) fn sheet_from(
+    base: &Sheet,
+    keys: &[&str],
+    crdt: &Fields,
+    table: &mut StyleTable,
+    style: impl FnMut(&str) -> Option<gridcraft_model::Style>,
+) -> Sheet {
+    let mut crdt = crdt.clone();
+    intern_line_styles(&mut crdt, table, style);
+    let default = sheet_object(&Sheet::new(base.name.clone()));
+    let Some(new) = overlay::<Sheet>(sheet_object(base), keys, &crdt, &default) else { return base.clone() };
+    let take = |k: &str| keys.contains(&k);
+    macro_rules! pick {
+        ($field:ident) => {
+            if take(stringify!($field)) { new.$field } else { base.$field.clone() }
+        };
+    }
+    Sheet {
+        name: base.name.clone(),
+        uid: base.uid,
+        file_id: base.file_id,
+        cells: base.cells.clone(),
+        csv_min_columns: base.csv_min_columns,
+        cell_pictures: pick!(cell_pictures),
+        spill: base.spill.clone(),
+        spill_ranges: base.spill_ranges.clone(),
+        cols: pick!(cols),
+        rows: pick!(rows),
+        default_col_width: pick!(default_col_width),
+        xlsx_default_col_width: base.xlsx_default_col_width,
+        default_row_height: pick!(default_row_height),
+        merges: pick!(merges),
+        freeze: pick!(freeze),
+        split_pane: base.split_pane.clone(),
+        tab_color: pick!(tab_color),
+        visibility: pick!(visibility),
+        show_gridlines: pick!(show_gridlines),
+        show_headings: pick!(show_headings),
+        show_formulas: base.show_formulas,
+        show_zeros: pick!(show_zeros),
+        show_outline_symbols: pick!(show_outline_symbols),
+        summary_below: pick!(summary_below),
+        summary_right: pick!(summary_right),
+        right_to_left: pick!(right_to_left),
+        show_page_breaks: base.show_page_breaks,
+        zoom: base.zoom,
+        cond_formats: pick!(cond_formats),
+        validations: pick!(validations),
+        tables: pick!(tables),
+        autofilter: pick!(autofilter),
+        comments: pick!(comments),
+        hyperlinks: pick!(hyperlinks),
+        charts: pick!(charts),
+        images: pick!(images),
+        shapes: pick!(shapes),
+        sparklines: pick!(sparklines),
+        slicers: pick!(slicers),
+        controls: pick!(controls),
+        pivots: pick!(pivots),
+        protection: pick!(protection),
+        edit_ranges: pick!(edit_ranges),
+        print: pick!(print),
+        view_active: base.view_active,
+        view_top_left: base.view_top_left,
+        view: base.view,
+        view_zooms: base.view_zooms,
+        preserved: base.preserved.clone(),
+    }
+}
+
+/// `base` with the rest fields named in `keys` read from `crdt`. Macros that arrive come as the
+/// JSON format's entries in `macros_read`, for the engine to check and load as it does for a file.
+pub(crate) fn workbook_from(base: &Workbook, keys: &[&str], crdt: &Fields) -> Workbook {
+    let default = workbook_object(&Workbook::new());
+    let Some(new) = overlay::<Workbook>(workbook_object(base), keys, crdt, &default) else { return base.clone() };
+    let take = |k: &str| keys.contains(&k);
+    macro_rules! pick {
+        ($field:ident) => {
+            if take(stringify!($field)) { new.$field } else { base.$field.clone() }
+        };
+    }
+    let macros_arrived = take("macros");
+    Workbook {
+        sheets: base.sheets.clone(),
+        names: pick!(names),
+        styles: base.styles.clone(),
+        theme: pick!(theme),
+        date_system: pick!(date_system),
+        calc: pick!(calc),
+        show_objects: pick!(show_objects),
+        remove_personal_info: pick!(remove_personal_info),
+        active_sheet: base.active_sheet.clone(),
+        view: pick!(view),
+        props: pick!(props),
+        protected_structure: pick!(protected_structure),
+        structure_password: pick!(structure_password),
+        write_reservation: pick!(write_reservation),
+        custom_lists: pick!(custom_lists),
+        cell_styles: pick!(cell_styles),
+        preserved_table_styles: base.preserved_table_styles.clone(),
+        phonetics: pick!(phonetics),
+        vba_project: pick!(vba_project),
+        csv_delimiter: pick!(csv_delimiter),
+        macros: if macros_arrived { Default::default() } else { base.macros.clone() },
+        macros_read: if macros_arrived { new.macros_read } else { base.macros_read.clone() },
+        macros_unread: base.macros_unread.clone(),
+        text_defaults: pick!(text_defaults),
+        preserved: if take("chart_sheets") { new.preserved } else { base.preserved.clone() },
+        dropped_model: base.dropped_model.clone(),
+        source_dir: base.source_dir.clone(),
+        region: base.region,
+        source_path: base.source_path.clone(),
+    }
+}

@@ -131,12 +131,17 @@ pub fn has_doc(s: &Session) -> std::result::Result<(), String> {
 pub fn can_undo(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     not_grouping(s)?;
+    not_co_editing(s)?;
     if s.active().is_some_and(|d| !d.undo.is_empty()) { Ok(()) } else { Err("nothing to undo".into()) }
 }
 pub fn can_redo(s: &Session) -> std::result::Result<(), String> {
     has_doc(s)?;
     not_grouping(s)?;
+    not_co_editing(s)?;
     if s.active().is_some_and(|d| !d.redo.is_empty()) { Ok(()) } else { Err("nothing to redo".into()) }
+}
+fn not_co_editing(s: &Session) -> std::result::Result<(), String> {
+    if s.active().is_some_and(|d| d.collab != crate::collab::Mode::Off) { Err(crate::collab::UNDO_OFF.into()) } else { Ok(()) }
 }
 /// Undo and Redo wait while an undo group is open on the active document (an action that spans
 /// several calls is still running).
@@ -438,6 +443,9 @@ pub(crate) fn commit<R>(d: &mut DocState, f: impl FnOnce(&mut Ctx) -> Result<R>)
     };
     let r = f(&mut ctx)?;
     let Ctx { mut wb, mut changed, structural, recalc_all, mut fit_rows, protection_checked, edits, rebuild_deps, grown, .. } = ctx;
+    if crate::collab::refuses_edits(d, &edits) {
+        return Err(EngineError::Other(crate::collab::STRUCTURE_OFF.into()));
+    }
     // Equations whose source changed (or that arrived without a layout, as from a paste) are
     // laid out here, so painting only ever reads the cache.
     wb.refresh_equations();

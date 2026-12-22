@@ -174,6 +174,35 @@ pub(crate) fn paint_selection(input: SelectionPaintInput<'_>) {
             p.extend(egui::Shape::dashed_line_with_offset(&pts, Stroke::new(2.0, t.sel_border), &[4.0], &[4.0], phase));
         }
     }
+    paint_peer_cursors(p, geo, sh, app, t, (rows, cols));
+}
+
+fn paint_peer_cursors(p: &Painter, geo: &Geo, sh: &Sheet, app: &SheetApp, t: &Tokens, (rows, cols): ((u32, u32), (u32, u32))) {
+    let Some(d) = app.session.active() else { return };
+    for peer in app.peer_cursors.iter().filter(|c| c.doc == d.uid && c.sheet == d.wb.active_sheet()) {
+        let range = sh.merge_at(peer.cell).unwrap_or_else(|| RangeRef::cell(peer.cell));
+        if !range_in_pane(range, rows, cols) {
+            continue;
+        }
+        let rect = geo.range_rect(sh, range);
+        let color = peer.color.unwrap_or(t.accent);
+        for side in outline_bands(rect, 2.0, p.clip_rect()) {
+            p.rect_filled(side, 0.0, color);
+        }
+        if peer.name.is_empty() {
+            continue;
+        }
+        let galley = p.layout_no_wrap(peer.name.clone(), egui::FontId::proportional(10.0), t.on_accent);
+        let tag = peer_tag_rect(rect, galley.size(), p.clip_rect());
+        p.rect_filled(tag, 2.0, color);
+        p.galley(tag.min + vec2(3.0, 1.0), galley, t.on_accent);
+    }
+}
+
+fn peer_tag_rect(cell: Rect, text: egui::Vec2, clip: Rect) -> Rect {
+    let size = text + vec2(6.0, 2.0);
+    let above = Rect::from_min_size(pos2(cell.left() - 1.0, cell.top() - size.y - 1.0), size);
+    if above.top() >= clip.top() { above } else { Rect::from_min_size(pos2(cell.left() - 1.0, cell.bottom() + 1.0), size) }
 }
 
 /// The areas after a click: with `add` (Ctrl) the clicked area is added, or removed when it is already
@@ -311,6 +340,23 @@ mod selection_fill_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_tag_tests {
+    use super::*;
+
+    #[test]
+    fn a_peer_tag_sits_above_its_cell_unless_the_pane_cuts_it_off() {
+        let clip = Rect::from_min_max(pos2(0.0, 100.0), pos2(800.0, 600.0));
+        let text = vec2(20.0, 12.0);
+        let cell = |y: f32| Rect::from_min_size(pos2(64.0, y), vec2(64.0, 20.0));
+        let tag = peer_tag_rect(cell(300.0), text, clip);
+        assert!(tag.bottom() <= 300.0 && tag.top() >= clip.top(), "{tag:?}");
+        let tag = peer_tag_rect(cell(100.0), text, clip);
+        assert!(tag.top() >= 120.0, "under a cell in the top row: {tag:?}");
+        assert_eq!(tag.size(), vec2(26.0, 14.0));
     }
 }
 

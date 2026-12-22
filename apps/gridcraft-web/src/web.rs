@@ -43,9 +43,7 @@ pub fn start() {
         // `data-host="page"` on the canvas opts a page in instead: it runs GridCraft in its own
         // document and talks over DOM `CustomEvent`s on the canvas.
         let bridge = crate::host::Bridge::detect(&canvas);
-        if bridge.is_some() {
-            crate::collab::listen(&canvas);
-        }
+        let room_canvas = bridge.is_some().then(|| canvas.clone());
         let app_bridge = bridge.clone();
         let result = eframe::WebRunner::new()
             .start(
@@ -104,7 +102,8 @@ pub fn start() {
                         bridge.post_ready();
                     }
                     crate::api::install(&mut app, cc.egui_ctx.clone());
-                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs }))
+                    let room = room_canvas.as_ref().map(|canvas| crate::collab::Room::listen(canvas, &cc.egui_ctx));
+                    Ok(Box::new(WebShell { app, inbox, bridge: app_bridge, prefs, room }))
                 }),
             )
             .await;
@@ -133,6 +132,7 @@ struct WebShell {
     inbox: Inbox,
     bridge: Option<crate::host::Bridge>,
     prefs: crate::prefs::PrefsSync,
+    room: Option<crate::collab::Room>,
 }
 
 fn local_storage() -> Option<web_sys::Storage> {
@@ -162,6 +162,9 @@ impl eframe::App for WebShell {
             });
         }
         self.app.logic(ctx);
+        if let Some(room) = &self.room {
+            room.frame(&mut self.app);
+        }
         self.app.close_path(ctx);
         // Store changed preferences straight away: a reload or closed tab runs no exit code (#1562).
         let changed = self.prefs.changed(&self.app);
@@ -187,6 +190,9 @@ impl eframe::App for WebShell {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.ui(ui);
+        if let Some(room) = &self.room {
+            room.frame(&mut self.app);
+        }
         if let Some(bridge) = &self.bridge {
             bridge.sync(&mut self.app);
         }

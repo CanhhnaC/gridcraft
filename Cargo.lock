@@ -3370,8 +3370,11 @@ name = "gridcraft-collab"
 version = "0.20.0"
 dependencies = [
  "gridcraft-core",
+ "gridcraft-formula",
  "gridcraft-model",
  "loro",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3407,6 +3410,7 @@ dependencies = [
  "getrandom 0.4.3",
  "gridcraft-calc",
  "gridcraft-chart",
+ "gridcraft-collab",
  "gridcraft-core",
  "gridcraft-formula",
  "gridcraft-functions",

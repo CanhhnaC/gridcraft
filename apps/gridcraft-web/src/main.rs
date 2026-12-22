@@ -13,7 +13,7 @@
 //! workbook to open and stores what GridCraft saves (`host`). A page can host GridCraft in its
 //! own document (no iframe) with `data-host="page"` on the canvas, talking over DOM `CustomEvent`s
 //! on the canvas. `&author=` names the user for notes and comments in either host mode.
-//! A hosted page can probe the co-editing byte path with `gridcraft:collab-probe` (`collab`).
+//! A hosted page can co-edit the workbook in a collab room through `gridcraft:collab-*` events (`collab`).
 //! `window.gridcraft` (`craft-web-api`) is the page command API in every mode: `request`,
 //! `execute`, `commands`, `docInspect`, `uiInspect` and `screenshot` over the control methods
 //! (`api`).
