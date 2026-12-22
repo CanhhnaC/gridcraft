@@ -28,7 +28,7 @@
 //!
 //! A table renamed this way keeps the formulas that named it naming the table that kept the name.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use gridcraft_core::CellRef;
@@ -211,8 +211,7 @@ fn matched(old: &[Json], new: &[Json]) -> Vec<Option<usize>> {
     }
     let a: Vec<usize> = (0..old.len()).filter(|i| !used[*i] && id_of(&old[*i]).is_none()).collect();
     let b: Vec<usize> = (0..new.len()).filter(|j| assigned[*j].is_none() && id_of(&new[*j]).is_none()).collect();
-    let pairs = common(&a, &b, |x, y| old[x] == new[y]);
-    let mut anchors = pairs.clone();
+    let mut anchors = common(&a.iter().map(|i| &old[*i]).collect::<Vec<_>>(), &b.iter().map(|j| &new[*j]).collect::<Vec<_>>());
     anchors.push((a.len(), b.len()));
     let mut prev = (0, 0);
     for (x, y) in anchors {
@@ -227,31 +226,17 @@ fn matched(old: &[Json], new: &[Json]) -> Vec<Option<usize>> {
     assigned
 }
 
-fn common(a: &[usize], b: &[usize], same: impl Fn(usize, usize) -> bool) -> Vec<(usize, usize)> {
-    let head = a.iter().zip(b).take_while(|(x, y)| same(**x, **y)).count();
-    let tail = a[head..].iter().rev().zip(b[head..].iter().rev()).take_while(|(x, y)| same(**x, **y)).count();
-    let (ma, mb) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
-    let mut len = vec![vec![0usize; mb.len() + 1]; ma.len() + 1];
-    for i in (0..ma.len()).rev() {
-        for j in (0..mb.len()).rev() {
-            len[i][j] = if same(ma[i], mb[j]) { len[i + 1][j + 1] + 1 } else { len[i + 1][j].max(len[i][j + 1]) };
-        }
+/// Pairs of places that hold equal entries, in order on both sides. Equal entries are looked up,
+/// not compared pairwise: a row inserted above moves every range of a list at once, and a sheet
+/// can have thousands.
+fn common(a: &[&Json], b: &[&Json]) -> Vec<(usize, usize)> {
+    let mut at: HashMap<&Json, VecDeque<usize>> = HashMap::new();
+    for (i, v) in a.iter().enumerate() {
+        at.entry(v).or_default().push_back(i);
     }
-    let mut out: Vec<(usize, usize)> = (0..head).map(|k| (k, k)).collect();
-    let (mut i, mut j) = (0, 0);
-    while i < ma.len() && j < mb.len() {
-        if same(ma[i], mb[j]) {
-            out.push((head + i, head + j));
-            i += 1;
-            j += 1;
-        } else if len[i + 1][j] >= len[i][j + 1] {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    out.extend((0..tail).map(|k| (a.len() - tail + k, b.len() - tail + k)));
-    out
+    let found: Vec<Option<usize>> = b.iter().map(|v| at.get_mut(v)?.pop_front()).collect();
+    let stays = increasing(&found.iter().map(|i| i.map(|i| i as f64)).collect::<Vec<_>>());
+    found.into_iter().enumerate().filter(|(j, _)| stays[*j]).filter_map(|(j, i)| Some((i?, j))).collect()
 }
 
 fn order(kept: &[Option<f64>]) -> Vec<f64> {
@@ -536,6 +521,12 @@ mod tests {
         let old = [v(r#"{"id":3,"t":"a"}"#), v(r#"{"r":"A1"}"#), v(r#"{"r":"B1"}"#), v(r#"{"r":"C1"}"#)];
         let new = [v(r#"{"r":"A1"}"#), v(r#"{"r":"B2"}"#), v(r#"{"r":"C1"}"#), v(r#"{"id":3,"t":"b"}"#), v(r#"{"id":4}"#)];
         assert_eq!(matched(&old, &new), vec![Some(1), Some(2), Some(3), Some(0), None]);
+    }
+
+    #[test]
+    fn a_long_list_whose_every_range_moved_keeps_its_keys_by_place() {
+        let list = |shift: usize| -> Vec<Json> { (0..20_000).map(|n| Json::from(format!("A{}", 2 * n + shift))).collect() };
+        assert_eq!(matched(&list(0), &list(1)), (0..20_000).map(Some).collect::<Vec<_>>());
     }
 
     #[test]
