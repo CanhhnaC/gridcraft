@@ -1508,12 +1508,12 @@ impl Replica {
                     flush.formats(rows, a, b, &mut self.styles, &mut self.journal)?;
                 }
             }
-            let (typed, edited, tiles) = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default(), &mut self.journal)?;
-            if typed {
+            let written = flush.cells(o, sheet, &mut self.styles, self.fragile.entry(id.clone()).or_default(), &mut self.journal)?;
+            if written.any {
                 self.pending.typed.insert(id.clone());
             }
-            self.pending.edited.extend(edited.into_iter().map(|(rows, line)| (id.clone(), rows, line)));
-            self.new_tiles.extend(tiles.into_iter().map(|t| (id.clone(), t)));
+            self.pending.edited.extend(written.edited.into_iter().map(|(rows, line)| (id.clone(), rows, line)));
+            self.new_tiles.extend(written.new_tiles.into_iter().map(|t| (id.clone(), t)));
         }
         self.journal.mute(false);
         if !edits.is_empty() {
@@ -1579,7 +1579,7 @@ impl Flush<'_> {
         styles: &mut Styles,
         fragile: &mut HashSet<(Line, Line)>,
         journal: &mut Journal,
-    ) -> Result<(bool, BTreeSet<(bool, Line)>, Vec<String>), Error> {
+    ) -> Result<Written, Error> {
         let id = self.host.id;
         let mut w = Writer::new(self.doc, id, fragile, journal);
         let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
@@ -1587,7 +1587,7 @@ impl Flush<'_> {
             for at in new.cells.diff(&old.cells) {
                 w.put(self.host, at, new.cells.get(at), &mut text)?;
             }
-            return Ok((w.wrote, w.edited, w.new_tiles));
+            return Ok(w.written());
         }
         for (at, cell) in new.cells.iter() {
             let prior = backward(at, self.edits).and_then(|p| old.cells.get(p));
@@ -1602,7 +1602,7 @@ impl Flush<'_> {
                 w.put(self.host, at, None, &mut text)?;
             }
         }
-        Ok((w.wrote, w.edited, w.new_tiles))
+        Ok(w.written())
     }
 
     fn formats(
@@ -1687,6 +1687,13 @@ fn read_returned(
     );
 }
 
+struct Written {
+    any: bool,
+    /// The lines of the written cells that have content; `true` for a row.
+    edited: BTreeSet<(bool, Line)>,
+    new_tiles: Vec<String>,
+}
+
 struct Writer<'a> {
     doc: &'a LoroDoc,
     id: &'a str,
@@ -1695,7 +1702,6 @@ struct Writer<'a> {
     fragile: &'a mut HashSet<(Line, Line)>,
     journal: &'a mut Journal,
     wrote: bool,
-    /// The lines of the written cells that have content; `true` for a row.
     edited: BTreeSet<(bool, Line)>,
     new_tiles: Vec<String>,
 }
@@ -1713,6 +1719,10 @@ impl<'a> Writer<'a> {
             edited: BTreeSet::new(),
             new_tiles: Vec::new(),
         }
+    }
+
+    fn written(self) -> Written {
+        Written { any: self.wrote, edited: self.edited, new_tiles: self.new_tiles }
     }
 
     fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, cell: Option<&Cell>, text: impl FnMut(&Cell) -> String) -> Result<(), Error> {
