@@ -762,6 +762,13 @@ impl Replica {
                 |sheet| self.kept.get(sheet).is_some_and(|n| *n > 0),
                 |(sheet, rows, line)| self.lines.get(sheet).is_some_and(|l| l.axis(*rows).index_of(line).is_none()),
             );
+            for (id, keys) in &self.keys {
+                let differing = keys.get(blocks::SHADOWED).into_iter().flatten().filter(|e| !e.enc.is_null());
+                let merges: Vec<String> = differing.map(|e| format!("merges/{}", e.key)).collect();
+                if self.tracker.hidden(&schema::objects_root(id), merges.iter().map(String::as_str)) {
+                    applied.notices.insert(Notice::ObjectReplaced);
+                }
+            }
             applied
         };
         finish(&mut wb, &applied);
@@ -1282,9 +1289,12 @@ impl Replica {
             self.journal.record(schema::META, NORMAL_KEY, was, raw);
         }
         let names = self.write_sheets(&doc, old, new, (&edits, &before))?;
-        let keys = if full { WORKBOOK_REST.to_vec() } else { fields::workbook_changes(old, new) };
+        let mut keys = if full { WORKBOOK_REST.to_vec() } else { fields::workbook_changes(old, new) };
+        if !edits.is_empty() && !self.name_keys.is_empty() && !keys.contains(&NAMES_FIELD) {
+            keys.push(NAMES_FIELD);
+        }
         if !keys.is_empty() {
-            self.write_workbook(&doc, old, new, &keys)?;
+            self.write_workbook(&doc, (old, new), &keys, !edits.is_empty())?;
         }
         let moved: Vec<&str> =
             moved.iter().filter_map(|u| self.ids.get(u)).filter(|id| self.pending.typed.contains(*id)).map(String::as_str).collect();
@@ -1328,19 +1338,21 @@ impl Replica {
         Ok(())
     }
 
-    fn write_workbook(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, keys: &[&str]) -> Result<(), Error> {
+    /// Writes the workbook's `keys`. When lines `moved`, a name is written unless the document's own
+    /// text already reads as it, for the text follows the lines.
+    fn write_workbook(&mut self, doc: &LoroDoc, (old, new): (&Workbook, &Workbook), keys: &[&str], moved: bool) -> Result<(), Error> {
         let json = fields::workbook_json(new);
         let whole: Vec<&str> = keys.iter().copied().filter(|k| *k != NAMES_FIELD).collect();
         put(&mut Blocks::new(doc, &self.link.media, schema::WORKBOOK.to_string(), &mut self.pending.writes, Some(&mut self.journal)), &whole, &json)?;
         if keys.contains(&NAMES_FIELD) {
-            let old_json = fields::workbook_json(old);
             let ids: Vec<String> = new.sheets.iter().map(|s| self.ids.get(&s.uid.get()).cloned().unwrap_or_default()).collect();
             let sheets = sheet_names(&self.ids, new);
             let lines = &self.lines;
             let book = book(&sheets, |id| lines.get(id));
+            let was = if moved { Some(blocks::names_now(&self.name_keys, &book)) } else { fields::workbook_json(old).remove(NAMES_FIELD) };
             let mut w =
                 Blocks::new(doc, &self.link.media, schema::NAMES.to_string(), &mut self.pending.writes, Some(&mut self.journal)).coded(None, &book);
-            self.name_keys = loro(blocks::write_names(&mut w, (old_json.get(NAMES_FIELD), &self.name_keys), json.get(NAMES_FIELD), &ids))?;
+            self.name_keys = loro(blocks::write_names(&mut w, (was.as_ref(), &self.name_keys), json.get(NAMES_FIELD), &ids))?;
         }
         Ok(())
     }
@@ -1421,10 +1433,13 @@ impl Replica {
         let old_book = book(&old_names, |id| before_lines.get(id).or_else(|| lines.get(id)));
         let book = book(&new_names, |id| lines.get(id));
         let empty = Sheet::new("");
+        let moved_ids: Vec<&str> = edits.keys().filter_map(|uid| self.ids.get(uid)).map(String::as_str).collect();
         for sheet in &new.sheets {
             let Some(id) = self.ids.get(&sheet.uid.get()) else { continue };
             let before = if fresh.contains(&sheet.uid.get()) { None } else { old_by_uid.get(&sheet.uid.get()).copied() };
-            if before.is_some_and(|o| Arc::ptr_eq(o, sheet)) {
+            // Its objects may read lines that moved on another sheet.
+            let reads_moved = !moved_ids.is_empty() && self.keys.get(id).is_some_and(|k| blocks::reads_sheet(k, &moved_ids));
+            if !reads_moved && before.is_some_and(|o| Arc::ptr_eq(o, sheet)) {
                 continue;
             }
             let meta = doc.get_map(&*schema::sheet_root(id));
@@ -1443,7 +1458,7 @@ impl Replica {
                 None => SHEET_REST.to_vec(),
             };
             let (json, old_json) = (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default());
-            if !sheet_edits.is_empty() {
+            if !sheet_edits.is_empty() || reads_moved {
                 // Lines that moved change what the ranges kept by id read as, so every object the
                 // sheet has is written again if what the document holds no longer reads as it.
                 let held = |k: &str| [&json, &old_json].iter().any(|f| f.get(k).is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())));
@@ -1483,6 +1498,12 @@ impl Replica {
                             Vec::new(),
                         ),
                     };
+                    if field == "merges" {
+                        for e in known.remove(blocks::SHADOWED).unwrap_or_default() {
+                            loro(w.put(&format!("{field}/{}", e.key), None))?;
+                        }
+                    }
+                    let was = known.get(field).map_or(&[][..], Vec::as_slice);
                     let mut now = loro(blocks::write_list(&mut w, field, (old_list.as_ref(), was), new_list.as_ref(), &mut mint))?;
                     let mut at = 0;
                     now.retain(|_| {

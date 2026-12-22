@@ -10,6 +10,8 @@
 //! | `\u{1}c<row>,<col>` | a cell (`{"row":r,"col":c}`), by the ids of its lines |
 //! | `\u{1}r<row>,<col>,<row>,<col>` | a range (`{"start":..,"end":..}`) |
 //! | `\u{1}f<form>` / `\u{1}F<form>` | a formula or reference text, without or with its leading `=` |
+//! | `\u{1}h<row>,<col>\|<form>` / `\u{1}H…` | the same in a rule, with the first cell of its ranges, which its relative references are written for |
+//! | `\u{1}x<text>` | a text that itself starts with U+0001 |
 //!
 //! A formula form is [`crate::formula`]'s. Where each form sits is listed per field in [`Walk::entry`]
 //! and [`Walk::whole`]: the object lists (conditional formats, validations, tables, charts, pictures,
@@ -20,19 +22,29 @@
 //! the next line that shows (a range left with none is gone), as the engine's own delete does; an
 //! anchor or a pivot's corner collapses onto the line that takes the place; a sparkline's cell, and a
 //! rule left without a range, go away with their line, and come back with it; a name whose lines are
-//! gone reads as `#REF!`. What cannot be named by id stays as written ([`Walk::kept`] counts it): a text that is not what printing it gives,
-//! a span of sheets, another workbook, a place beyond the lines the room has.
+//! gone reads as `#REF!`. A rule whose first line is gone starts at the next one, and its relative
+//! references keep their distance to it. Merged areas that two people made over each other leave
+//! the first of them.
+//!
+//! What cannot be named by id stays as written ([`Walk::kept`] counts it): a text that is not what
+//! printing it gives, a span of sheets, another workbook, a place beyond the lines the room has.
 //! A floating object that moves and sizes with its cells keeps the size it was written with, so that
 //! size, too, counts as kept.
 
+use std::collections::{HashMap, HashSet};
+
 use gridcraft_core::{MAX_COLS, MAX_ROWS};
 use gridcraft_formula::{Expr, SheetSel};
+
 use serde_json::Value as Json;
 
 use crate::axis::Axis;
-use crate::formula::{self, Book, SheetLines, index, slot, span};
+use crate::formula::{self, Book, Rehost, SheetLines, index, slot, span};
 
 const MARK: char = '\u{1}';
+
+/// After [`MARK`]: a text that itself starts with the mark, as it was.
+const PLAIN: char = 'x';
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Dir {
@@ -48,6 +60,8 @@ pub(crate) struct Walk<'a> {
     /// still put out.
     pub kept: usize,
     dead: bool,
+    /// The top left cell of the ranges of the rule being walked, which its formulas are written for.
+    top_left: Option<(u32, u32)>,
 }
 
 fn pos(v: &Json) -> Option<(u32, u32)> {
@@ -59,9 +73,15 @@ fn cell_json(row: u32, col: u32) -> Json {
     serde_json::json!({"row": row, "col": col})
 }
 
-fn range_pos(v: &Json) -> Option<((u32, u32), (u32, u32))> {
+pub(crate) fn range_pos(v: &Json) -> Option<((u32, u32), (u32, u32))> {
     let o = v.as_object().filter(|o| o.len() == 2)?;
     Some((pos(o.get("start")?)?, pos(o.get("end")?)?))
+}
+
+/// The first row and the first column of a rule's ranges, which can come from different ones.
+fn top_left(v: &Json) -> Option<(u32, u32)> {
+    let ranges = v.get("ranges")?.as_array()?;
+    ranges.iter().filter_map(range_pos).map(|(start, _)| start).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1)))
 }
 
 fn has_refs(text: &str, parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError>) -> bool {
@@ -89,7 +109,7 @@ fn key(axis: &Axis, index: u32) -> Option<String> {
 
 impl<'a> Walk<'a> {
     pub fn new(dir: Dir, host: Option<&'a SheetLines<'a>>, book: &'a Book<'a>) -> Walk<'a> {
-        Walk { dir, host, book, kept: 0, dead: false }
+        Walk { dir, host, book, kept: 0, dead: false, top_left: None }
     }
 
     fn cell(&mut self, v: &mut Json, collapse: bool) {
@@ -164,9 +184,22 @@ impl<'a> Walk<'a> {
         let parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError> = if name { parse_name } else { |t| gridcraft_formula::parse(t) };
         match self.dir {
             Dir::Encode => {
+                if s.starts_with(MARK) {
+                    *v = Json::String(format!("{MARK}{PLAIN}{s}"));
+                    return;
+                }
                 let (eq, body) = s.strip_prefix('=').map_or((false, s.as_str()), |b| (true, b));
-                match self.encode_text(body, parse) {
-                    Some(form) => *v = Json::String(format!("{MARK}{}{form}", if eq { 'F' } else { 'f' })),
+                let first = self.top_left.zip(self.host).and_then(|((r, c), h)| Some(format!("{},{}|", key(h.rows, r)?, key(h.cols, c)?)));
+                match self.encode_text(body, parse, self.top_left.filter(|_| first.is_some())) {
+                    Some(form) => {
+                        let kind = match (first.is_some(), eq) {
+                            (true, true) => 'H',
+                            (true, false) => 'h',
+                            (false, true) => 'F',
+                            (false, false) => 'f',
+                        };
+                        *v = Json::String(format!("{MARK}{kind}{}{form}", first.unwrap_or_default()));
+                    }
                     None if has_refs(&s, parse) => self.kept += 1,
                     None => {}
                 }
@@ -181,17 +214,37 @@ impl<'a> Walk<'a> {
                 let (eq, form) = match rest.chars().next() {
                     Some('F') => (true, &rest[1..]),
                     Some('f') => (false, &rest[1..]),
+                    Some('H') => (true, &rest[1..]),
+                    Some('h') => (false, &rest[1..]),
+                    Some(PLAIN) => {
+                        *v = Json::String(rest[1..].to_string());
+                        return;
+                    }
                     _ => return,
                 };
                 let host = self.host.or_else(|| self.book.sheets.first());
-                if let Some((text, _)) = host.and_then(|h| formula::decode(form, h, self.book)) {
+                let hosted = rest.starts_with(['H', 'h']);
+                let read = host.and_then(|h| {
+                    if !hosted {
+                        return formula::decode(form, h, self.book).map(|(text, _)| (text, false));
+                    }
+                    let (first, form) = form.split_once('|')?;
+                    let (row, col) = first.split_once(',')?;
+                    let to = self.top_left.map_or(Rehost::default(), |(r, c)| Rehost {
+                        row: (index(h.rows, row) != Some(r)).then_some(r),
+                        col: (index(h.cols, col) != Some(c)).then_some(c),
+                    });
+                    formula::decode_at(form, h, self.book, to)
+                });
+                if let Some((text, guessed)) = read {
+                    self.kept += usize::from(guessed);
                     *v = Json::String(if eq { format!("={text}") } else { text });
                 }
             }
         }
     }
 
-    fn encode_text(&self, body: &str, parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError>) -> Option<String> {
+    fn encode_text(&self, body: &str, parse: fn(&str) -> Result<Expr, gridcraft_formula::ParseError>, at: Option<(u32, u32)>) -> Option<String> {
         let expr = parse(body).ok()?;
         let mut here = false;
         expr.walk(&mut |x| here |= matches!(x, Expr::Ref(r) if matches!(r.sheet, SheetSel::Current)));
@@ -200,7 +253,7 @@ impl<'a> Walk<'a> {
             None if here => return None,
             None => self.book.sheets.first()?,
         };
-        formula::encode(body, Some(&expr), host, self.book)
+        formula::encode_at(body, Some(&expr), host, self.book, at)
     }
 
     fn field<'v>(v: &'v mut Json, key: &str) -> Option<&'v mut Json> {
@@ -232,6 +285,13 @@ impl<'a> Walk<'a> {
             self.dead = true;
         }
         *items = kept;
+    }
+
+    /// The ranges of a rule, and the cell its formulas are written for.
+    fn rule_ranges(&mut self, v: &mut Json) {
+        let was = top_left(v);
+        self.ranges(v, "ranges");
+        self.top_left = if self.dir == Dir::Encode { was } else { top_left(v) };
     }
 
     fn range_at(&mut self, v: &mut Json, key: &str, nullable: bool) {
@@ -271,6 +331,10 @@ impl<'a> Walk<'a> {
     fn rule(&mut self, rule: &mut Json) {
         let Some(o) = rule.as_object_mut() else { return };
         let Some((kind, body)) = o.iter_mut().next() else { return };
+        // The engine moves only these kinds' formulas to another first cell.
+        if !matches!(kind.as_str(), "CellIs" | "Expression") {
+            self.top_left = None;
+        }
         match kind.as_str() {
             "CellIs" => self.texts(body, &["a", "b"]),
             "Expression" => self.texts(body, &["formula"]),
@@ -337,14 +401,16 @@ impl<'a> Walk<'a> {
         self.dead = false;
         match field {
             "cond_formats" => {
-                self.ranges(v, "ranges");
+                self.rule_ranges(v);
                 if let Some(r) = v.get_mut("rule") {
                     self.rule(r);
                 }
+                self.top_left = None;
             }
             "validations" => {
-                self.ranges(v, "ranges");
+                self.rule_ranges(v);
                 self.texts(v, &["f1", "f2"]);
+                self.top_left = None;
             }
             "tables" => self.table(v),
             "charts" => {
@@ -418,14 +484,15 @@ impl<'a> Walk<'a> {
 fn reconcile_columns(v: &mut Json, keys: &[String], host: &SheetLines<'_>) {
     let Some(((_, c0), (_, c1))) = v.get("range").and_then(range_pos) else { return };
     let Some(Json::Array(columns)) = v.get("columns").cloned() else { return };
-    if columns.len() != keys.len() {
+    if columns.len() != keys.len() || keys.is_empty() || c0 > c1 || c1 >= MAX_COLS {
         return;
     }
+    let at: HashMap<&str, usize> = keys.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
     let mut out: Vec<Json> = Vec::new();
-    let mut named: Vec<String> = columns.iter().filter_map(|c| c.get("name")?.as_str().map(str::to_lowercase)).collect();
+    let mut named: HashSet<String> = columns.iter().filter_map(|c| c.get("name")?.as_str().map(str::to_lowercase)).collect();
     let mut n = columns.len();
     for c in c0..=c1 {
-        let was = key(host.cols, c).and_then(|k| keys.iter().position(|x| *x == k));
+        let was = key(host.cols, c).and_then(|k| at.get(k.as_str()).copied());
         match was {
             Some(i) => out.push(columns[i].clone()),
             None => {
@@ -436,7 +503,7 @@ fn reconcile_columns(v: &mut Json, keys: &[String], host: &SheetLines<'_>) {
                         break name;
                     }
                 };
-                named.push(name.to_lowercase());
+                named.insert(name.to_lowercase());
                 out.push(serde_json::json!({
                     "name": name, "totals": "None", "totals_label": null, "formula": null,
                     "unique_name": null, "query_field_id": null, "xml": null

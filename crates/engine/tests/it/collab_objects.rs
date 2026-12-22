@@ -434,6 +434,139 @@ fn a_sheet_setting_that_arrives_after_the_rows_tells_as_one_before_them_does() {
     }
 }
 
+fn rule(range: &str, formula: &str) -> Json {
+    json!({"range": range, "rule": {"type": "expression", "formula": formula, "preset": "greenFill"}})
+}
+
+fn rules(p: &Peer) -> Vec<(String, String)> {
+    let s = p.wb().sheet(0).expect("a sheet");
+    let of = |r: &[RangeRef], f: Vec<&String>| (r.iter().map(RangeRef::a1).collect::<Vec<_>>().join(","), f[0].clone());
+    s.cond_formats.iter().map(|c| of(&c.ranges, c.rule.formulas())).chain(s.validations.iter().map(|v| of(&v.ranges, v.formulas()))).collect()
+}
+
+#[test]
+fn a_rule_whose_first_lines_go_at_once_starts_at_the_first_line_left() {
+    let mut p = room(2);
+    p[0].run("home.conditionalFormat", rule("A2:D10", "=$A2>5")).unwrap();
+    p[0].run("data.validation", json!({"range": "B2:B10", "type": "custom", "formula1": "=B2>0"})).unwrap();
+    exchange(&mut p);
+    quiet(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    let want = |a: &str, b: &str| vec![(a.to_string(), "$A2>5".to_string()), (b.to_string(), "B2>0".to_string())];
+    assert_eq!(rules(&p[0]), want("A2:D8", "B2:B8"));
+    for q in &mut p {
+        assert_eq!(told(q), Vec::<String>::new());
+    }
+    p[0].run("edit.undo", json!({})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(rules(&p[1]), want("A2:D9", "B2:B9"));
+}
+
+#[test]
+fn a_rule_added_while_its_first_line_goes_starts_at_the_first_line_left() {
+    for (range, formula, delete, want) in [
+        ("A2:D10", "=$A2>5", ("home.deleteRows", json!({"rows": "2"})), ("A2:D9", "$A2>5")),
+        ("B1:F1", "=B$1>0", ("home.deleteColumns", json!({"cols": "B"})), ("B1:E1", "B$1>0")),
+        ("A2:D10", "=SUM($A2:$D2)>$F$1", ("home.deleteRows", json!({"rows": "2"})), ("A2:D9", "SUM($A2:$D2)>$F$1")),
+    ] {
+        let mut p = room(2);
+        p[0].run("home.conditionalFormat", rule(range, formula)).unwrap();
+        p[1].run(delete.0, delete.1).unwrap();
+        exchange(&mut p);
+        same(&p);
+        assert_eq!(rules(&p[0]), vec![(want.0.to_string(), want.1.to_string())]);
+    }
+}
+
+#[test]
+fn a_rule_that_reads_another_line_says_so_when_it_starts_elsewhere() {
+    let mut p = room(2);
+    quiet(&mut p);
+    p[0].run("home.conditionalFormat", rule("A3:A9", "=$A3>$A2")).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(rules(&p[0]), vec![("A3:A8".to_string(), "$A3>$A2".to_string())]);
+    assert!(p.iter_mut().any(|q| told(q).contains(&RANGES_MAY_BE_OFF.to_string())));
+}
+
+#[test]
+fn merges_made_at_once_on_the_same_cells_keep_one_and_tell_the_other() {
+    let merges = |p: &Peer| p.wb().sheets[0].merges.iter().map(RangeRef::a1).collect::<Vec<_>>();
+    let mut p = room(2);
+    quiet(&mut p);
+    p[0].run("home.mergeCenter", json!({"range": "A1:B2"})).unwrap();
+    p[1].run("home.mergeCenter", json!({"range": "B2:C3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    let left = merges(&p[0]);
+    assert_eq!(left.len(), 1, "{left:?}");
+    let loser = usize::from(left[0] == "A1:B2");
+    assert_eq!(told(&mut p[loser]), vec![OBJECT_REPLACED.to_string()]);
+    assert_eq!(told(&mut p[1 - loser]), Vec::<String>::new());
+    p[0].run("home.unmergeCells", json!({"range": left[0]})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(merges(&p[1]), Vec::<String>::new(), "the hidden one doesn't come back");
+    assert_eq!(merges(&Peer::join(&p[0].snapshot())), Vec::<String>::new());
+
+    for q in &mut p {
+        q.run("home.mergeCenter", json!({"range": "E1:F2"})).unwrap();
+    }
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(merges(&p[0]), ["E1:F2"]);
+    for q in &mut p {
+        assert_eq!(told(q), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_text_that_starts_with_the_mark_reads_back_as_typed() {
+    let mut p = room(2);
+    let text = "\u{1}f1|!c0,0,0|\u{1}";
+    p[0].run("data.validation", json!({"range": "A1:A3", "type": "list", "formula1": text})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(p[1].wb().sheets[0].validations[0].f1, p[0].wb().sheets[0].validations[0].f1);
+    assert!(p[1].wb().sheets[0].validations[0].f1.contains('\u{1}'));
+}
+
+#[test]
+fn a_table_block_that_runs_past_the_sheet_is_not_filled_in() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let doc = p[1].link.doc().clone();
+    let sheet = doc.get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).expect("a sheet");
+    let map = doc.get_map(format!("objects:{}", *sheet));
+    let mut found = None;
+    map.for_each(|k, v| {
+        if k.starts_with("tables/") {
+            found = v.into_value().ok().and_then(|v| v.into_string().ok()).map(|v| (k.to_string(), v.to_string()));
+        }
+    });
+    let (key, raw) = found.expect("a table");
+    let mut block: Json = serde_json::from_str(&raw[raw.find('{').expect("json")..]).unwrap();
+    for (end, keys) in [(4_000_000_000u32, json!([])), (4_000_000_000, json!(["0"])), (100_000, json!([]))] {
+        block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": end}});
+        block["v"]["columns"] = Json::from(vec![json!({"name": "h", "totals": "None"}); keys.as_array().map_or(0, Vec::len)]);
+        block["v"]["col_keys"] = keys;
+        map.insert(&key, block.to_string()).unwrap();
+        doc.commit();
+        let update = p[1].link.take_local().expect("an update");
+        let at = p[0].doc;
+        let _ = p[0].s.collab_import(at, &update);
+        let columns = p[0].wb().sheets[0].tables.first().map_or(0, |t| t.columns.len());
+        assert!(columns <= 2, "{columns}");
+    }
+}
+
 #[test]
 fn a_sort_while_someone_types_in_the_range_tells_them() {
     let mut p = room(2);

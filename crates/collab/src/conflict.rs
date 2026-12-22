@@ -169,6 +169,12 @@ impl Tracker {
         out
     }
 
+    /// Whether this replica wrote one of `entries` (keys under `root`), which others' versions now
+    /// hide. Tells of each once.
+    pub fn hidden<'k>(&mut self, root: &str, entries: impl Iterator<Item = &'k str>) -> bool {
+        entries.filter(|key| self.mine.remove(&(root.to_string(), key.to_string())).is_some()).count() > 0
+    }
+
     pub fn notices(
         &mut self,
         doc: &LoroDoc,

@@ -14,6 +14,11 @@
 //! | `R<row>,<abs>,<row>,<abs>` | whole rows |
 //! | `C<col>,<abs>,<col>,<abs>` | whole columns |
 //!
+//! A rule's formula is written for the top left cell of the rule's ranges, and its relative
+//! references also carry `;` and how far each of their places was from that cell
+//! ([`encode_at`]). While the cell's line shows, they follow their lines like any other. Once it is
+//! gone the rule starts at another cell, and they keep their distance to that one instead.
+//!
 //! Reading it back gives each reference the place its lines have now. A deleted line moves a range
 //! end in to the next line that shows, as deleting rows inside a range shrinks it; a cell, or a
 //! range with no line left, becomes `#REF!`. Those are the engine's rules for a delete
@@ -61,6 +66,7 @@ fn flags(a: &Anchor) -> u8 {
 struct Encoder<'b, 'a> {
     book: &'b Book<'a>,
     host: &'b SheetLines<'a>,
+    at: Option<(u32, u32)>,
     refs: std::cell::RefCell<Vec<(String, Reference)>>,
 }
 
@@ -85,7 +91,15 @@ impl Encoder<'_, '_> {
             RefKind::Cols(c0, a0, c1, a1) if c0 <= c1 => format!("C{},{},{},{}", col(*c0)?, u8::from(*a0), col(*c1)?, u8::from(*a1)),
             _ => return None,
         };
-        Some(format!("{sheet}!{body}"))
+        let Some((row0, col0)) = self.at else { return Some(format!("{sheet}!{body}")) };
+        let (dr, dc) = (|i: u32| i64::from(i) - i64::from(row0), |i: u32| i64::from(i) - i64::from(col0));
+        let away = match &r.kind {
+            RefKind::Cell(a) => format!("{},{}", dr(a.row), dc(a.col)),
+            RefKind::Range(a, b) => format!("{},{},{},{}", dr(a.row), dc(a.col), dr(b.row), dc(b.col)),
+            RefKind::Rows(r0, _, r1, _) => format!("{},{}", dr(*r0), dr(*r1)),
+            RefKind::Cols(c0, _, c1, _) => format!("{},{}", dc(*c0), dc(*c1)),
+        };
+        Some(format!("{sheet}!{body};{away}"))
     }
 }
 
@@ -112,11 +126,16 @@ fn positional(r: &Reference, sep: &str) -> String {
 }
 
 pub(crate) fn encode(text: &str, expr: Option<&Expr>, host: &SheetLines<'_>, book: &Book<'_>) -> Option<String> {
+    encode_at(text, expr, host, book, None)
+}
+
+/// [`encode`] for a rule's formula, written for the cell `at` (row, column).
+pub(crate) fn encode_at(text: &str, expr: Option<&Expr>, host: &SheetLines<'_>, book: &Book<'_>, at: Option<(u32, u32)>) -> Option<String> {
     let expr = expr?;
     if text.contains(MARK) {
         return None;
     }
-    let enc = Encoder { book, host, refs: std::cell::RefCell::new(Vec::new()) };
+    let enc = Encoder { book, host, at, refs: std::cell::RefCell::new(Vec::new()) };
     let template = gridcraft_formula::print_with(expr, &enc);
     let refs = enc.refs.into_inner();
     if refs.is_empty() {
@@ -166,7 +185,41 @@ fn anchor(row: u32, col: u32, flags: &str) -> Option<Anchor> {
     Some(Anchor { row, col, row_abs: f & 1 != 0, col_abs: f & 2 != 0 })
 }
 
-fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, fragile: &mut bool) -> Option<Option<Reference>> {
+/// Where a rule starts now, for the axes on which the line its formula was written for is gone.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Rehost {
+    pub row: Option<u32>,
+    pub col: Option<u32>,
+}
+
+/// What decoding a formula found besides its text.
+#[derive(Clone, Copy, Default)]
+struct Found {
+    fragile: bool,
+    guessed: bool,
+}
+
+/// A place kept by its distance from the rule's first cell: `None` when it goes by line id.
+fn rehosted(away: Option<&i64>, absolute: bool, to: Option<u32>, max: u32) -> Option<Option<u32>> {
+    let (away, to) = (away?, to.filter(|_| !absolute)?);
+    Some(i64::from(to).checked_add(*away).and_then(|i| u32::try_from(i).ok()).filter(|i| *i < max))
+}
+
+/// The span between two places, each by line id unless it was rehosted.
+fn span_of(axis: &Axis, (lo, hi): (&str, &str), moved: (Option<Option<u32>>, Option<Option<u32>>), max: u32) -> Option<(u32, u32)> {
+    let (first, last) = match moved {
+        (None, None) => return span(axis, lo, hi, max),
+        (Some(a), Some(b)) => (a?, b?),
+        (Some(a), None) => {
+            let (before, shows) = slot(axis, hi)?;
+            (a?, u32::try_from(if shows { before } else { before.checked_sub(1)? }).ok()?)
+        }
+        (None, Some(b)) => (u32::try_from(slot(axis, lo)?.0).ok()?, b?),
+    };
+    (first <= last && last < max).then_some((first, last))
+}
+
+fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost, found: &mut Found) -> Option<Option<Reference>> {
     let (sheet, body) = text.split_once('!')?;
     let (lines, sel) = if sheet.is_empty() {
         (host, SheetSel::Current)
@@ -176,24 +229,43 @@ fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, fragile: &mut 
             None => return Some(None),
         }
     };
+    let (body, away) = match body.split_once(';') {
+        Some((body, away)) => (body, away.split(',').map(|d| d.parse().ok()).collect::<Option<Vec<i64>>>()?),
+        None => (body, Vec::new()),
+    };
     let mut chars = body.chars();
     let kind = chars.next()?;
     let parts: Vec<&str> = chars.as_str().split(',').collect();
     let mut seen = |axis: &Axis, key: &str| {
         let at = index(axis, key);
-        *fragile |= at.is_none();
+        found.fragile |= at.is_none();
+        at
+    };
+    let mut guessed = false;
+    let mut place = |i: usize, absolute: bool, rows: bool| {
+        let (to, max) = if rows { (to.row, MAX_ROWS) } else { (to.col, MAX_COLS) };
+        let at = rehosted(away.get(i), absolute, to, max);
+        guessed |= at.is_some() && (!sheet.is_empty() || away.get(i) != Some(&0));
         at
     };
     let kind = match (kind, parts.as_slice()) {
         ('c', [r, c, f]) => {
-            let (Some(row), Some(col)) = (seen(lines.rows, r), seen(lines.cols, c)) else { return Some(None) };
+            let flags = anchor(0, 0, f)?;
+            let row = place(0, flags.row_abs, true).unwrap_or_else(|| seen(lines.rows, r));
+            let col = place(1, flags.col_abs, false).unwrap_or_else(|| seen(lines.cols, c));
+            let (Some(row), Some(col)) = (row, col) else { return Some(None) };
             RefKind::Cell(anchor(row, col, f)?)
         }
         ('r', [r0, c0, f0, r1, c1, f1]) => {
             for (axis, key) in [(lines.rows, r0), (lines.rows, r1), (lines.cols, c0), (lines.cols, c1)] {
                 seen(axis, key);
             }
-            let (Some((top, bottom)), Some((left, right))) = (span(lines.rows, r0, r1, MAX_ROWS), span(lines.cols, c0, c1, MAX_COLS)) else {
+            let (a, b) = (anchor(0, 0, f0)?, anchor(0, 0, f1)?);
+            let rows = (place(0, a.row_abs, true), place(2, b.row_abs, true));
+            let cols = (place(1, a.col_abs, false), place(3, b.col_abs, false));
+            let (Some((top, bottom)), Some((left, right))) =
+                (span_of(lines.rows, (r0, r1), rows, MAX_ROWS), span_of(lines.cols, (c0, c1), cols, MAX_COLS))
+            else {
                 return Some(None);
             };
             RefKind::Range(anchor(top, left, f0)?, anchor(bottom, right, f1)?)
@@ -201,26 +273,40 @@ fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, fragile: &mut 
         ('R', [r0, a0, r1, a1]) => {
             seen(lines.rows, r0);
             seen(lines.rows, r1);
-            let Some((top, bottom)) = span(lines.rows, r0, r1, MAX_ROWS) else { return Some(None) };
+            let moved = (place(0, *a0 == "1", true), place(1, *a1 == "1", true));
+            let Some((top, bottom)) = span_of(lines.rows, (r0, r1), moved, MAX_ROWS) else { return Some(None) };
             RefKind::Rows(top, *a0 == "1", bottom, *a1 == "1")
         }
         ('C', [c0, a0, c1, a1]) => {
             seen(lines.cols, c0);
             seen(lines.cols, c1);
-            let Some((left, right)) = span(lines.cols, c0, c1, MAX_COLS) else { return Some(None) };
+            let moved = (place(0, *a0 == "1", false), place(1, *a1 == "1", false));
+            let Some((left, right)) = span_of(lines.cols, (c0, c1), moved, MAX_COLS) else { return Some(None) };
             RefKind::Cols(left, *a0 == "1", right, *a1 == "1")
         }
         _ => return None,
     };
+    found.guessed |= guessed;
     Some(Some(Reference { sheet: sel, kind }))
 }
 
+/// The text of `form`, and whether it names a line that doesn't show.
 pub(crate) fn decode(form: &str, host: &SheetLines<'_>, book: &Book<'_>) -> Option<(String, bool)> {
+    read(form, host, book, Rehost::default()).map(|(text, found)| (text, found.fragile))
+}
+
+/// The text of a form [`encode_at`] made, and whether a reference in it was placed by its distance
+/// alone though lines that moved since may have changed that distance.
+pub(crate) fn decode_at(form: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost) -> Option<(String, bool)> {
+    read(form, host, book, to).map(|(text, found)| (text, found.guessed))
+}
+
+fn read(form: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost) -> Option<(String, Found)> {
     let (n, rest) = form.split_once('|')?;
     let n: usize = n.parse().ok()?;
-    let mut parts = rest.splitn(n + 1, '|');
-    let mut fragile = false;
-    let refs: Vec<Option<Reference>> = (0..n).map(|_| decode_ref(parts.next()?, host, book, &mut fragile)).collect::<Option<_>>()?;
+    let mut parts = rest.splitn(n.checked_add(1)?, '|');
+    let mut found = Found::default();
+    let refs: Vec<Option<Reference>> = (0..n).map(|_| decode_ref(parts.next()?, host, book, to, &mut found)).collect::<Option<_>>()?;
     let template = parts.next()?;
     if template.matches(MARK).count() != n {
         return None;
@@ -240,9 +326,9 @@ pub(crate) fn decode(form: &str, host: &SheetLines<'_>, book: &Book<'_>) -> Opti
     if refs.iter().any(Option::is_none)
         && let Ok(e) = gridcraft_formula::parse(&out)
     {
-        return Some((gridcraft_formula::print(&e), fragile));
+        return Some((gridcraft_formula::print(&e), found));
     }
-    Some((out, fragile))
+    Some((out, found))
 }
 
 #[cfg(test)]

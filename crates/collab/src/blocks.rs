@@ -48,11 +48,16 @@ use crate::undo::{Journal, raw_string, untag};
 pub(crate) struct Entry {
     pub key: String,
     pub z: f64,
-    /// The entry with its ranges by line id, as the document keeps them (lists only).
+    /// The entry with its ranges by line id, as the document keeps them.
     pub enc: Json,
 }
 
 pub(crate) type ListKeys = HashMap<&'static str, Vec<Entry>>;
+
+/// The key in [`ListKeys`] of the merged areas the document holds but nobody sees, each because it
+/// overlaps one before it: two people merged there at once. The next change of the sheet's merged
+/// areas removes them.
+pub(crate) const SHADOWED: &str = "shadowed merges";
 
 pub(crate) struct Blocks<'a> {
     pub root: String,
@@ -166,11 +171,62 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<
     let mut fields = Fields::new();
     let mut keys = ListKeys::new();
     for (field, entries) in found {
-        let (values, entries) = sorted(entries);
+        let (mut values, mut entries) = sorted(entries);
+        if field == "merges" {
+            keys.insert(SHADOWED, drop_overlaps(&mut values, &mut entries));
+        }
         fields.insert(field.to_string(), Json::Array(values));
         keys.insert(field, entries);
     }
     (fields, keys, kept)
+}
+
+type Area = ((u32, u32), (u32, u32));
+
+fn overlap(a: &Area, b: &Area) -> bool {
+    let (((r0, c0), (r1, c1)), ((s0, d0), (s1, d1))) = (a, b);
+    r0 <= s1 && s0 <= r1 && c0 <= d1 && d0 <= c1
+}
+
+fn any_overlap(areas: &[Area]) -> bool {
+    let mut by_row: Vec<&Area> = areas.iter().collect();
+    by_row.sort_unstable();
+    let mut open: Vec<&Area> = Vec::new();
+    by_row.into_iter().any(|a| {
+        open.retain(|b| b.1.0 >= a.0.0);
+        let hit = open.iter().any(|b| overlap(a, b));
+        open.push(a);
+        hit
+    })
+}
+
+/// Takes out the merged areas that overlap one before them, and returns those that differ from it
+/// with their own key and those that repeat it with an empty `enc`.
+fn drop_overlaps(values: &mut Vec<Json>, entries: &mut Vec<Entry>) -> Vec<Entry> {
+    let areas: Vec<Option<Area>> = values.iter().map(ranges::range_pos).collect();
+    if !any_overlap(&areas.iter().flatten().copied().collect::<Vec<_>>()) {
+        return Vec::new();
+    }
+    let mut shown: Vec<Area> = Vec::new();
+    let mut shadowed = Vec::new();
+    let (mut kept_values, mut kept) = (Vec::new(), Vec::new());
+    for ((v, mut e), area) in values.drain(..).zip(entries.drain(..)).zip(areas) {
+        match area.and_then(|a| shown.iter().find(|b| overlap(&a, b)).map(|b| *b == a)) {
+            Some(same) => {
+                if same {
+                    e.enc = Json::Null;
+                }
+                shadowed.push(e);
+            }
+            None => {
+                shown.extend(area);
+                kept_values.push(v);
+                kept.push(e);
+            }
+        }
+    }
+    (*values, *entries) = (kept_values, kept);
+    shadowed
 }
 
 pub(crate) fn restate(w: &mut Blocks<'_>, field: &str, key: &str, (z, v): (f64, &Json), was: &str) -> Result<(), LoroError> {
@@ -452,11 +508,16 @@ pub(crate) fn write_names(
     };
     let mut out = Vec::with_capacity(named.len());
     for (((key, v, model), z), a) in named.into_iter().zip(places).zip(&assigned) {
-        if a.is_none_or(|i| unscoped(&old[i]) != unscoped(model) || keys[i].z.total_cmp(&z).is_ne()) {
+        let same = |i: usize| unscoped(&old[i]) == unscoped(model);
+        if a.is_none_or(|i| !same(i) || keys[i].z.total_cmp(&z).is_ne()) {
             let block = w.block(NAMES_FIELD, z, &v);
             w.put(&key, Some(block))?;
         }
-        out.push(Entry { key, z, enc: Json::Null });
+        let enc = match a {
+            Some(i) if same(*i) => keys[*i].enc.clone(),
+            _ => w.encoded(NAMES_FIELD, &v),
+        };
+        out.push(Entry { key, z, enc });
     }
     let live: HashSet<&str> = out.iter().map(|e| e.key.as_str()).collect();
     for e in keys {
@@ -467,11 +528,36 @@ pub(crate) fn write_names(
     Ok(out)
 }
 
+/// The names `keys` stand for, as the document's text reads under the lines `book` has now.
+pub(crate) fn names_now(keys: &[Entry], book: &Book<'_>) -> Json {
+    let read = |e: &Entry| {
+        let mut v = e.enc.clone();
+        Walk::new(Dir::Decode, None, book).name(&mut v);
+        v
+    };
+    Json::Array(keys.iter().map(read).collect())
+}
+
+/// Whether an entry holds a reference that names a line of one of `sheets`, by sheet id.
+pub(crate) fn reads_sheet(keys: &ListKeys, sheets: &[&str]) -> bool {
+    fn hit(v: &Json, marks: &[String]) -> bool {
+        match v {
+            Json::String(s) => marks.iter().any(|m| s.contains(m)),
+            Json::Array(a) => a.iter().any(|v| hit(v, marks)),
+            Json::Object(o) => o.values().any(|v| hit(v, marks)),
+            _ => false,
+        }
+    }
+    let marks: Vec<String> = sheets.iter().map(|id| format!("|{id}!")).collect();
+    keys.values().flatten().any(|e| hit(&e.enc, &marks))
+}
+
 pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String], book: &Book<'_>) -> (Option<Json>, Vec<Entry>) {
     let mut found: Vec<(f64, String, Json, Json)> = Vec::new();
     doc.get_map(schema::NAMES).for_each(|key, value| {
         let ValueOrContainer::Value(LoroValue::String(text)) = value else { return };
         let Some((z, mut v)) = read_block(untag(&text)) else { return };
+        let enc = v.clone();
         Walk::new(Dir::Decode, None, book).name(&mut v);
         if let Some(slot) = v.get_mut("scope") {
             match slot.as_str().map(|id| sheet_ids.iter().position(|s| s == id)) {
@@ -480,7 +566,7 @@ pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String], book: &Book<'_>) -
                 None => *slot = Json::Null,
             }
         }
-        found.push((z, key.to_string(), v, Json::Null));
+        found.push((z, key.to_string(), v, enc));
     });
     let (values, entries) = sorted(found);
     ((!values.is_empty()).then_some(Json::Array(values)), entries)
