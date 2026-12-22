@@ -125,3 +125,17 @@ fn a_room_of_another_kind_is_refused() {
     let snapshot = doc.export(gridcraft_engine::collab::loro::ExportMode::Snapshot).unwrap();
     assert!(matches!(export(&snapshot, &[], &Limits::default()), Err(Error::Room(_))));
 }
+
+#[test]
+fn the_file_version_an_excel_file_names_its_writer_with_comes_back_in_the_export() {
+    use gridcraft_engine::model::preserved::{Preserved, PreservedXml};
+    let excel = r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="11008"/>"#;
+    let mut wb = with_picture();
+    wb.preserved =
+        Some(Arc::new(Preserved { elements: vec![PreservedXml { slot: "fileVersion".into(), xml: excel.into() }], ..Preserved::default() }));
+    let room = import(&xlsx(&wb), &Limits::default()).unwrap();
+    assert_eq!(room.left_out, Vec::<String>::new());
+    let back = read(&export(&room.snapshot, &room.media, &Limits::default()).unwrap());
+    let kept = back.preserved.as_ref().and_then(|p| p.elements.iter().find(|e| e.slot == "fileVersion")).map(|e| e.xml.as_str());
+    assert_eq!(kept, Some(excel));
+}

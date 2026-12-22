@@ -141,6 +141,24 @@ const SHEET_ROOTS: &[&str] = &["queryTable", "tableSingleCells"];
 const SHEET_ELEMENT_KINDS: &[&str] = &["oleObject", "ctrlProp", "control", "image", "package", "printerSettings"];
 /// Attributes of `<fileVersion>` (CT_FileVersion).
 const FILE_VERSION_ATTRS: &[&str] = &["appName", "lastEdited", "lowestEdited", "rupBuild", "codeName"];
+
+/// The `<fileVersion>` element a read keeps: its known attributes, in a fixed order, escaped.
+fn file_version_xml(v: &xml::El) -> String {
+    let mut x = String::from("<fileVersion");
+    for k in FILE_VERSION_ATTRS {
+        if let Some(a) = v.attr(k) {
+            let _ = write!(x, " {k}=\"{}\"", esc_attr(a));
+        }
+    }
+    x.push_str("/>");
+    x
+}
+
+/// Whether `text` is a `<fileVersion>` element exactly as a read keeps it, and so safe to write
+/// into a workbook part as it is.
+pub fn is_kept_file_version(text: &str) -> bool {
+    xml::parse(text.as_bytes()).is_ok_and(|v| v.name == "fileVersion" && file_version_xml(&v) == text)
+}
 /// Kept sheet elements, in schema order (all after `<legacyDrawing>`, before `<tableParts>`).
 const SHEET_SLOTS: &[&str] = &["legacyDrawingHF", "picture", "oleObjects", "controls"];
 /// Rewritten kinds a kept PivotTable (source in another workbook) reaches: the table, from the

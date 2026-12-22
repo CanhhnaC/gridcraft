@@ -14,6 +14,7 @@
 
 use std::sync::Arc;
 
+use gridcraft_model::preserved::{Preserved, PreservedXml};
 use gridcraft_model::{CellStore, LineInfo, Sheet, StyleTable, Workbook};
 use serde_json::{Map, Value as Json};
 
@@ -89,7 +90,26 @@ pub(crate) const WORKBOOK_REST: &[&str] = &[
     "macros",
     "text_defaults",
     "chart_sheets",
+    FILE_VERSION,
 ];
+
+/// The rest field holding the `<fileVersion>` element a file named its writer with, kept for
+/// saving the workbook again: Excel trusts a file's saved values only by it.
+pub(crate) const FILE_VERSION: &str = "file_version";
+
+fn file_version(p: Option<&Arc<Preserved>>) -> Option<&str> {
+    p?.elements.iter().find(|e| e.slot == "fileVersion").map(|e| e.xml.as_str())
+}
+
+/// `p` with `xml` as its `<fileVersion>` element: none when `xml` is not one as a read keeps it.
+fn with_file_version(p: Option<Arc<Preserved>>, xml: Option<&str>) -> Option<Arc<Preserved>> {
+    let mut kept = p.as_deref().cloned().unwrap_or_default();
+    kept.elements.retain(|e| e.slot != "fileVersion");
+    if let Some(xml) = xml.filter(|x| gridcraft_xlsx::is_kept_file_version(x)) {
+        kept.elements.push(PreservedXml { slot: "fileVersion".into(), xml: xml.into() });
+    }
+    (!kept.is_empty() || kept.chart_sheets_unreadable).then(|| Arc::new(kept))
+}
 
 fn same_arc<T: PartialEq>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     match (a, b) {
@@ -252,6 +272,9 @@ pub(crate) fn workbook_changes(old: &Workbook, new: &Workbook) -> Vec<&'static s
     if !same_arc(preserved, &old.preserved) {
         out.push("chart_sheets");
     }
+    if file_version(preserved.as_ref()) != file_version(old.preserved.as_ref()) {
+        out.push(FILE_VERSION);
+    }
     out
 }
 
@@ -300,7 +323,11 @@ fn workbook_object(wb: &Workbook) -> Fields {
 }
 
 pub(crate) fn workbook_json(wb: &Workbook) -> Fields {
-    only(workbook_object(wb), WORKBOOK_REST)
+    let mut json = only(workbook_object(wb), WORKBOOK_REST);
+    if let Some(xml) = file_version(wb.preserved.as_ref()) {
+        json.insert(FILE_VERSION.into(), Json::String(xml.into()));
+    }
+    json
 }
 
 fn object(json: Result<Json, serde_json::Error>) -> Fields {
@@ -416,7 +443,8 @@ pub(crate) fn sheet_from(base: &Sheet, keys: &[&str], crdt: &Fields) -> Sheet {
 /// JSON format's entries in `macros_read`, for the engine to check and load as it does for a file.
 pub(crate) fn workbook_from(base: &Workbook, keys: &[&str], crdt: &Fields) -> Workbook {
     let default = workbook_object(&Workbook::new());
-    let Some(new) = overlay::<Workbook>(workbook_object(base), keys, crdt, &default) else { return base.clone() };
+    let serde_keys: Vec<&str> = keys.iter().copied().filter(|k| *k != FILE_VERSION).collect();
+    let Some(new) = overlay::<Workbook>(workbook_object(base), &serde_keys, crdt, &default) else { return base.clone() };
     let take = |k: &str| keys.contains(&k);
     macro_rules! pick {
         ($field:ident) => {
@@ -449,7 +477,13 @@ pub(crate) fn workbook_from(base: &Workbook, keys: &[&str], crdt: &Fields) -> Wo
         macros_read: if macros_arrived { new.macros_read } else { base.macros_read.clone() },
         macros_unread: base.macros_unread.clone(),
         text_defaults: pick!(text_defaults),
-        preserved: if take("chart_sheets") { new.preserved } else { base.preserved.clone() },
+        preserved: match (take("chart_sheets"), take(FILE_VERSION)) {
+            (false, false) => base.preserved.clone(),
+            (sheets, version) => with_file_version(
+                if sheets { new.preserved } else { base.preserved.clone() },
+                if version { crdt.get(FILE_VERSION).and_then(Json::as_str) } else { file_version(base.preserved.as_ref()) },
+            ),
+        },
         dropped_model: base.dropped_model.clone(),
         source_dir: base.source_dir.clone(),
         region: base.region,

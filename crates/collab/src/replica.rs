@@ -1877,10 +1877,9 @@ fn read_sheet(
     (sheet, fragile, keys)
 }
 
-/// Whether `p` holds file content a room leaves out: all of it but the chart sheets, which the
-/// room keeps, the `fileVersion` element naming the app that last wrote the file, which every
-/// save writes anew, and the original parts of embedded charts, which [`chart_details_left_out`]
-/// judges.
+/// Whether `p` holds file content a room leaves out: all of it but the chart sheets and the
+/// `fileVersion` element, which the room keeps, and the original parts of embedded charts, which
+/// [`chart_details_left_out`] judges.
 fn kept_for_the_file(p: Option<&Arc<Preserved>>) -> bool {
     p.is_some_and(|p| {
         let elements = p.elements.iter().filter(|e| e.slot != "fileVersion").cloned().collect();

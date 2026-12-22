@@ -168,3 +168,20 @@ fn a_cell_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
     assert_eq!(data(&b), bytes);
     assert_eq!(b.model.sheet(0).and_then(|s| s.cell_pictures.get(&at(1, 1))).map(|c| c.alt.clone()), Some("logo".to_string()));
 }
+
+#[test]
+fn the_file_version_a_file_named_its_writer_with_reaches_whoever_joins() {
+    use gridcraft_model::preserved::{Preserved, PreservedXml};
+    let excel = r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="11008"/>"#;
+    let mut wb = sample();
+    let elements =
+        vec![PreservedXml { slot: "fileVersion".into(), xml: excel.into() }, PreservedXml { slot: "calcPr".into(), xml: "<calcPr/>".into() }];
+    wb.preserved = Some(Arc::new(Preserved { elements, ..Preserved::default() }));
+    let a = Peer::seed(wb);
+    let mut b = Peer::join(&a.snapshot());
+    let kept = |p: &Peer| p.model.preserved.as_ref().map(|p| p.elements.iter().map(|e| e.xml.clone()).collect::<Vec<_>>());
+    assert_eq!(kept(&b), Some(vec![excel.to_string()]), "the file's version crosses; the rest of what the file kept does not");
+    b.edit(|wb| Arc::make_mut(&mut wb.sheets[0]).set_value(at(9, 9), Value::Number(9.0)));
+    assert_eq!(kept(&b), Some(vec![excel.to_string()]));
+    assert_eq!(kept(&a).map(|e| e.len()), Some(2), "the seeder keeps all it read");
+}

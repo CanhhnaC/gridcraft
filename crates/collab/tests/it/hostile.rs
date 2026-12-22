@@ -118,6 +118,25 @@ fn hostile_updates_leave_a_working_replica() {
 }
 
 #[test]
+fn a_file_version_that_is_not_one_as_a_read_keeps_it_is_dropped() {
+    let file_version =
+        |peer: &Peer| peer.model.preserved.as_ref().and_then(|p| p.elements.iter().find(|e| e.slot == "fileVersion")).map(|e| e.xml.clone());
+    for text in [r#"<fileVersion appName="xl"/><calcPr/>"#, r#"<fileVersion appName="xl" evil="1"/>"#, "<calcPr/>", "<fileVersion"] {
+        let mut peer = victim();
+        let json = serde_json::to_string(text).unwrap();
+        let bytes = attack(&peer, |d, _| d.get_map("workbook").insert("file_version", json.as_str()).map(drop).unwrap());
+        peer.receive(&bytes);
+        assert_eq!(file_version(&peer), None, "{text}");
+    }
+    let mut peer = victim();
+    let excel = r#"<fileVersion appName="xl" lastEdited="7" lowestEdited="7" rupBuild="11008"/>"#;
+    let json = serde_json::to_string(excel).unwrap();
+    let bytes = attack(&peer, |d, _| d.get_map("workbook").insert("file_version", json.as_str()).map(drop).unwrap());
+    peer.receive(&bytes);
+    assert_eq!(file_version(&peer).as_deref(), Some(excel));
+}
+
+#[test]
 fn another_schema_is_refused() {
     let peer = victim();
     let bytes = attack(&peer, |d, _| d.get_map("meta").insert("schema", 99).map(drop).unwrap());

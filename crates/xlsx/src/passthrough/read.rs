@@ -405,14 +405,7 @@ impl KeptReader {
         // Excel trusts the saved cell values only when both are present; without them it
         // recalculates everything on open, and links into closed workbooks come back as errors.
         if let Some(v) = wb_xml.child("fileVersion") {
-            let mut x = String::from("<fileVersion");
-            for k in FILE_VERSION_ATTRS {
-                if let Some(a) = v.attr(k) {
-                    let _ = write!(x, " {k}=\"{}\"", esc_attr(a));
-                }
-            }
-            x.push_str("/>");
-            p.elements.push(PreservedXml { slot: "fileVersion".into(), xml: x });
+            p.elements.push(PreservedXml { slot: "fileVersion".into(), xml: file_version_xml(v) });
         }
         // calcFeatures and the self-contained extensions (x14/x15 workbookPr, Mac entries).
         crate::extlist::keep_workbook(cx, data_model, wb_xml.child("extLst"), has_reference_syntax, &mut p);
