@@ -648,6 +648,7 @@ fn an_entry_that_does_not_read_leaves_the_others_of_its_kind() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "integration test never compiled for wasm")]
 fn a_line_edit_under_thousands_of_ranges_kept_as_positions_does_not_stall() {
     let mut p = room(2);
     p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
