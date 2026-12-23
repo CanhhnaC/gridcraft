@@ -18,7 +18,7 @@ use serde_json::Value as Json;
 use crate::axis::{self, Axis, Line};
 use crate::blocks::{self, Blocks, Entry, ListKeys, map_string};
 use crate::cells;
-use crate::conflict::{Notice, Pending, Tracker};
+use crate::conflict::{Notice, Pending, SheetLine, Tracker};
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS, SHEET_REST, WORKBOOK_REST};
 use crate::formula::{self, Book, SheetLines};
 use crate::media::Media;
@@ -760,7 +760,7 @@ impl Replica {
                 &self.link.doc,
                 &inbox.changed,
                 |sheet| self.kept.get(sheet).is_some_and(|n| *n > 0),
-                |(sheet, rows, line)| self.lines.get(sheet).is_some_and(|l| l.axis(*rows).index_of(line).is_none()),
+                |at| self.lines.get(&at.sheet).is_some_and(|l| l.axis(at.is_row).index_of(&at.line).is_none()),
             );
             for (id, keys) in &self.keys {
                 let differing = keys.get(blocks::SHADOWED).into_iter().flatten().filter(|e| !e.enc.is_null());
@@ -1256,7 +1256,7 @@ impl Replica {
             loro(map.insert(&key, true))?;
             self.journal.record(&schema::axis_roots(&id, rows)[if shown { 1 } else { 2 }], &key, was, Some("1".into()));
             if !shown {
-                self.pending.hid.push((id, rows, line));
+                self.pending.deleted.push(SheetLine { sheet: id, is_row: rows, line });
             }
         }
         Ok(by_sheet)
@@ -1552,7 +1552,7 @@ impl Replica {
             if written.any {
                 self.pending.typed.insert(id.clone());
             }
-            self.pending.edited.extend(written.edited.into_iter().map(|(rows, line)| (id.clone(), rows, line)));
+            self.pending.edited.extend(written.edited.into_iter().map(|(is_row, line)| SheetLine { sheet: id.clone(), is_row, line }));
             self.new_tiles.extend(written.new_tiles.into_iter().map(|t| (id.clone(), t)));
         }
         self.journal.mute(false);
@@ -1729,7 +1729,7 @@ fn read_returned(
 
 struct Written {
     any: bool,
-    /// The lines of the written cells that have content; `true` for a row.
+    /// Lines a value or formula was written in; `true` for a row.
     edited: BTreeSet<(bool, Line)>,
     new_tiles: Vec<String>,
 }

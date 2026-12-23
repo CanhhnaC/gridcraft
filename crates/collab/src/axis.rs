@@ -24,8 +24,8 @@
 //! | lines inserted at one place | all kept, together per insert, in one order on every replica |
 //! | the same line deleted twice | deleted once; overlapping deletes delete the union |
 //! | lines inserted among lines another deletes | the inserted lines stay, where the deleted ones were |
-//! | a cell edited on a line another deletes | the edit goes with the line (kept in the document, hidden), and its author is told |
-//! | a cell edited on a line another moves | the same: a move deletes the line and inserts one with what the mover saw |
+//! | a value or formula typed on a line another deletes | it goes with the line (kept in the document, hidden), and its author is told |
+//! | a value or formula typed on a line another moves | the same: a move deletes the line and inserts one with what the mover saw |
 //! | a cell edited or a formula typed below an insert | it moves down with its line; references follow their lines |
 //! | a reference to a line another deletes | `#REF!`, or a range end that moves in |
 //! | rows and columns | independent: both apply |

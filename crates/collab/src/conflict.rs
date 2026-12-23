@@ -30,14 +30,22 @@ pub enum Notice {
     RangesMayBeOff,
     /// Someone sorted or moved cells on a sheet this person was typing on at the same time.
     CellsMoved,
-    /// Someone deleted or moved a row or column at the same time as this person changed a cell in
-    /// it. A moved line is a new one that holds what its author saw, so the change is gone from both.
+    /// Someone deleted or moved a row or column while this person typed a value or formula in it. A
+    /// move makes a new line from what the mover saw, so the typing is on neither line.
     EditGoneWithLine,
 }
 
 const RECENT: usize = 16;
 
+/// Edited lines remembered: the loss of an edit older than these is not told.
 const RECENT_LINES: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SheetLine {
+    pub sheet: String,
+    pub is_row: bool,
+    pub line: Line,
+}
 
 #[derive(Default)]
 pub(crate) struct Pending {
@@ -45,9 +53,9 @@ pub(crate) struct Pending {
     pub lines: HashSet<String>,
     pub placed: HashSet<String>,
     pub typed: HashSet<String>,
-    /// The lines of the cells with content this replica wrote, by sheet; `true` for a row.
-    pub edited: BTreeSet<(String, bool, Line)>,
-    pub hid: Vec<(String, bool, Line)>,
+    /// Lines this replica wrote a value or formula in.
+    pub edited: BTreeSet<SheetLine>,
+    pub deleted: Vec<SheetLine>,
 }
 
 #[derive(Default)]
@@ -57,7 +65,7 @@ pub(crate) struct Tracker {
     lines: HashMap<String, VecDeque<ID>>,
     placed: HashMap<String, VecDeque<ID>>,
     typed: HashMap<String, ID>,
-    edited: VecDeque<((String, bool, Line), ID)>,
+    edited: VecDeque<(SheetLine, ID)>,
 }
 
 fn remember(recent: &mut HashMap<String, VecDeque<ID>>, sheet: &str, id: ID) {
@@ -98,10 +106,9 @@ fn replaced(root: &str) -> Option<Notice> {
     }
 }
 
-/// Whether `peer` was the last to hide or show `line`.
-fn hid(doc: &LoroDoc, peer: u64, (sheet, rows, line): &(String, bool, Line)) -> bool {
-    let [_, shown, deleted] = schema::axis_roots(sheet, *rows);
-    [shown, deleted].iter().any(|root| doc.get_map(&**root).get_last_editor(&line.key()) == Some(peer))
+fn last_deleted_or_shown_by(doc: &LoroDoc, peer: u64, at: &SheetLine) -> bool {
+    let [_, shown, deleted] = schema::axis_roots(&at.sheet, at.is_row);
+    [shown, deleted].iter().any(|root| doc.get_map(&**root).get_last_editor(&at.line.key()) == Some(peer))
 }
 
 impl Tracker {
@@ -130,8 +137,8 @@ impl Tracker {
             let excess = pending.edited.len().saturating_sub(RECENT_LINES);
             self.edited.extend(pending.edited.into_iter().skip(excess).map(|line| (line, id)));
             self.edited.drain(..self.edited.len().saturating_sub(RECENT_LINES));
-            if !pending.hid.is_empty() {
-                self.edited.retain(|(line, _)| !pending.hid.contains(line));
+            if !pending.deleted.is_empty() {
+                self.edited.retain(|(line, _)| !pending.deleted.contains(line));
             }
         }
         if let Some(end) = vv.get(&peer) {
@@ -180,7 +187,7 @@ impl Tracker {
         doc: &LoroDoc,
         changed: &[(String, String)],
         drifts: impl Fn(&str) -> bool,
-        gone: impl Fn(&(String, bool, Line)) -> bool,
+        gone: impl Fn(&SheetLine) -> bool,
     ) -> BTreeSet<Notice> {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();
@@ -224,7 +231,10 @@ impl Tracker {
             if !lines.is_empty() {
                 let before = self.edited.len();
                 self.edited.retain(|(line, mine)| {
-                    !(lines.contains(line.0.as_str()) && gone(line) && hid(doc, a.last.peer, line) && at_once(doc, id, *mine))
+                    !(lines.contains(line.sheet.as_str())
+                        && gone(line)
+                        && last_deleted_or_shown_by(doc, a.last.peer, line)
+                        && at_once(doc, id, *mine))
                 });
                 if self.edited.len() < before {
                     out.insert(Notice::EditGoneWithLine);
