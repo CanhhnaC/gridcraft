@@ -230,18 +230,19 @@ impl<'a> Walk<'a> {
                 };
                 let host = self.host.or_else(|| self.book.sheets.first());
                 let hosted = rest.starts_with(['H', 'h']);
-                let read = host.and_then(|h| {
-                    if !hosted {
-                        return formula::decode(form, h, self.book).map(|(text, _)| (text, false));
-                    }
-                    let (first, form) = form.split_once('|')?;
-                    let (row, col) = first.split_once(',')?;
-                    let to = self.top_left.map_or(Rehost::default(), |(r, c)| Rehost {
-                        row: (index(h.rows, row) != Some(r)).then_some(r),
-                        col: (index(h.cols, col) != Some(c)).then_some(c),
-                    });
-                    formula::decode_at(form, h, self.book, to)
-                });
+                let read = if hosted {
+                    host.and_then(|h| {
+                        let (first, form) = form.split_once('|')?;
+                        let (row, col) = first.split_once(',')?;
+                        let to = self.top_left.map_or(Rehost::default(), |(r, c)| Rehost {
+                            row: (index(h.rows, row) != Some(r)).then_some(r),
+                            col: (index(h.cols, col) != Some(c)).then_some(c),
+                        });
+                        formula::decode_at(form, h, self.book, to)
+                    })
+                } else {
+                    formula::decode(form, host, self.book).map(|(text, _)| (text, false))
+                };
                 if let Some((text, guessed)) = read {
                     self.kept += usize::from(guessed);
                     *v = Json::String(if eq { format!("={text}") } else { text });

@@ -1,7 +1,7 @@
 use gridcraft_core::RangeRef;
 use gridcraft_engine::UiRequest;
 use gridcraft_engine::collab::loro::LoroMap;
-use gridcraft_engine::collab::{CELLS_MOVED, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
+use gridcraft_engine::collab::{CELLS_MOVED, EDIT_GONE_WITH_LINE, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
 use gridcraft_engine::core::CellRef;
 use serde_json::{Value as Json, json};
 
@@ -330,6 +330,29 @@ fn a_name_scoped_to_a_sheet_keeps_its_sheet_when_sheets_move_at_once() {
         let rate = wb.names.iter().find(|n| n.name == "Rate").expect("the name");
         assert_eq!(rate.scope.and_then(|i| wb.sheets.get(i)).map(|s| s.name.as_str()), Some("Data"));
     }
+}
+
+#[test]
+fn a_name_reads_as_a_lost_reference_when_every_sheet_is_deleted_at_once() {
+    let mut p = room(1);
+    p[0].run("home.insertSheet", json!({})).unwrap();
+    p[0].take();
+    let late = Peer::join(&p[0].snapshot());
+    p.push(late);
+    let kept = p[0].wb().sheets[1].name.clone();
+    for (peer, sheet) in p.iter_mut().zip([0, 1]) {
+        peer.run("sheet.activate", json!({"sheet": sheet})).unwrap();
+        peer.run("home.deleteSheet", json!({})).unwrap();
+    }
+    p[0].run("formulas.defineName", json!({"name": "Spot", "refersTo": format!("={kept}!$A$5")})).unwrap();
+    exchange(&mut p);
+    let formula = |q: &Peer| q.wb().names.iter().find(|n| n.name == "Spot").map(|n| n.formula.clone());
+    assert_eq!(formula(&p[0]).as_deref(), Some("#REF!"));
+    assert_eq!(formula(&p[1]).as_deref(), Some("#REF!"));
+    p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
+    exchange(&mut p);
+    assert_eq!(formula(&p[1]).as_deref(), Some("#REF!"));
+    same(&p);
 }
 
 #[test]
@@ -715,6 +738,176 @@ fn a_sort_while_someone_types_in_the_range_tells_them() {
 }
 
 #[test]
+fn an_edit_on_a_line_another_deletes_or_moves_at_once_tells_its_author() {
+    for (command, params, typed) in [
+        ("home.deleteRows", json!({"rows": "2"}), "B2"),
+        ("home.deleteColumns", json!({"cols": "B"}), "B2"),
+        ("sheet.moveColumns", json!({"cols": "B:B", "before": 4}), "B2"),
+    ] {
+        for typist_first in [true, false] {
+            let mut p = room(3);
+            p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2, 3], [4, 5, 6], [7, 8, 9]]})).unwrap();
+            exchange(&mut p);
+            quiet(&mut p);
+            p[0].run(command, params.clone()).unwrap_or_else(|e| panic!("{command}: {e}"));
+            p[1].run("cell.set", json!({"cell": typed, "input": "typed"})).unwrap();
+            p[2].run("cell.set", json!({"cell": "D9", "input": "elsewhere"})).unwrap();
+            let updates: Vec<Vec<u8>> = p.iter().map(|q| q.take().expect("an update")).collect();
+            for (to, q) in p.iter_mut().enumerate() {
+                let order = if typist_first { [1, 2, 0] } else { [0, 2, 1] };
+                for from in order.into_iter().filter(|f| *f != to) {
+                    q.receive(&updates[from]);
+                }
+            }
+            same(&p);
+            assert_eq!(told(&mut p[1]), vec![EDIT_GONE_WITH_LINE.to_string()], "{command}");
+            assert_eq!(told(&mut p[0]), Vec::<String>::new(), "{command}");
+            assert_eq!(told(&mut p[2]), Vec::<String>::new(), "{command}");
+        }
+    }
+}
+
+#[test]
+fn a_line_deleted_after_its_edit_was_seen_or_by_its_editor_too_tells_no_one() {
+    let mut p = room(2);
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    exchange(&mut p);
+    quiet(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    exchange(&mut p);
+    p[1].run("cell.set", json!({"cell": "B5", "input": "typed"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "5"})).unwrap();
+    p[0].run("home.deleteRows", json!({"rows": "5"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    for q in &mut p {
+        assert_eq!(told(q), Vec::<String>::new());
+    }
+}
+
+fn told_nothing(p: &mut [Peer], what: &str) {
+    same(p);
+    for (i, q) in p.iter_mut().enumerate() {
+        assert_eq!(told(q), Vec::<String>::new(), "{what}: session {i}");
+    }
+}
+
+#[test]
+fn a_line_deleted_by_one_who_saw_the_edit_tells_no_one_whoever_inserted_it() {
+    let mut p = room(3);
+    p[0].run("home.insertRows", json!({"rows": "2"})).unwrap();
+    exchange(&mut p);
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    let typing = p[1].take().unwrap();
+    p[2].receive(&typing);
+    p[2].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    let delete = p[2].take().unwrap();
+    p[0].run("home.insertRows", json!({"rows": "7"})).unwrap();
+    let insert = p[0].take().unwrap();
+    p[1].receive(&delete);
+    p[1].receive(&insert);
+    p[0].receive(&typing);
+    p[0].receive(&delete);
+    p[2].receive(&insert);
+    told_nothing(&mut p, "the inserter had not seen the edit, the deleter had");
+
+    p[0].run("home.insertRows", json!({"rows": "9"})).unwrap();
+    p[1].run("cell.set", json!({"cell": "B4", "input": "typed"})).unwrap();
+    let typing = p[1].take().unwrap();
+    p[0].receive(&typing);
+    p[0].run("home.deleteRows", json!({"rows": "4"})).unwrap();
+    let both = p[0].take().unwrap();
+    p[1].receive(&both);
+    p[2].receive(&typing);
+    p[2].receive(&both);
+    told_nothing(&mut p, "one update holds a line edit from before the typing and the delete after it");
+
+    p[0].run("home.insertRows", json!({"rows": "2"})).unwrap();
+    exchange(&mut p);
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    p[0].run("home.insertRows", json!({"rows": "7"})).unwrap();
+    exchange(&mut p);
+    told_nothing(&mut p, "the typist deleted the line");
+}
+
+#[test]
+fn of_two_deletes_around_an_edit_only_the_one_that_took_its_line_counts() {
+    for (first, second, lost) in [("7", "2", false), ("2", "6", true)] {
+        let mut p = room(2);
+        p[0].run("range.setValues", json!({"range": "A1", "values": [[1], [2], [3], [4], [5], [6], [7], [8]]})).unwrap();
+        exchange(&mut p);
+        p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+        let typing = p[1].take().unwrap();
+        p[0].run("home.deleteRows", json!({"rows": first})).unwrap();
+        p[0].receive(&typing);
+        p[0].run("home.deleteRows", json!({"rows": second})).unwrap();
+        exchange(&mut p);
+        same(&p);
+        let notice = if lost { vec![EDIT_GONE_WITH_LINE.to_string()] } else { Vec::new() };
+        assert_eq!(told(&mut p[1]), notice, "row {first}, then row {second}");
+        assert_eq!(told(&mut p[0]), Vec::<String>::new());
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "integration test never compiled for wasm")]
+fn many_replicas_in_the_history_do_not_stall_the_search_for_a_lost_edit() {
+    let mut p = room(2);
+    let crowd = gridcraft_engine::collab::loro::LoroDoc::new();
+    crowd.import(&p[0].snapshot()).unwrap();
+    for i in 0..8000u64 {
+        crowd.set_peer_id(1_000_000 + i).unwrap();
+        crowd.get_map("crowd").insert(&i.to_string(), true).unwrap();
+        crowd.commit();
+    }
+    let crowd = crowd.export(gridcraft_engine::collab::loro::ExportMode::all_updates()).unwrap();
+    p.iter_mut().for_each(|q| q.receive(&crowd));
+    let rows: Vec<[u32; 1]> = (0..8000).map(|r| [r]).collect();
+    p[1].run("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    let typing = p[1].take().unwrap();
+    p[0].receive(&typing);
+    p[0].run("home.deleteRows", json!({"rows": "1:8000"})).unwrap();
+    let delete = p[0].take().unwrap();
+    let start = std::time::Instant::now();
+    p[1].receive(&delete);
+    assert!(start.elapsed().as_secs() < 5, "the delete took {:?}", start.elapsed());
+    assert_eq!(told(&mut p[1]), Vec::<String>::new());
+}
+
+#[test]
+fn an_edit_sent_after_the_delete_came_in_unseen_still_tells() {
+    let mut p = room(2);
+    p[0].run("range.setValues", json!({"range": "A1", "values": [[1], [2], [3]]})).unwrap();
+    exchange(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    p[1].link.import(&p[0].take().unwrap()).unwrap();
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(told(&mut p[1]), vec![EDIT_GONE_WITH_LINE.to_string()]);
+    assert_eq!(told(&mut p[0]), Vec::<String>::new());
+}
+
+#[test]
+fn cells_that_only_shifted_or_changed_format_are_no_lost_edits() {
+    for (command, params) in [
+        ("sheet.moveColumns", json!({"cols": "A:A", "before": 3})),
+        ("home.insertColumns", json!({"cols": "A"})),
+        ("home.bold", json!({"range": "A2"})),
+    ] {
+        let mut p = room(2);
+        p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, "=A1"], [5, 6]]})).unwrap();
+        exchange(&mut p);
+        p[0].run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        p[1].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+        exchange(&mut p);
+        same(&p);
+        assert!(!told(&mut p[0]).contains(&EDIT_GONE_WITH_LINE.to_string()), "{command}");
+    }
+}
+
+#[test]
 fn a_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
     let mut p = room(2);
     let mut png = Vec::new();
@@ -788,6 +981,26 @@ fn copies_of_a_picture_hold_its_bytes_once_however_the_sheet_is_read() {
     shared(&p[1]);
     assert!(p[0].link.take_media().is_empty() && p[1].link.take_media().is_empty(), "the store has the picture");
     same(&p);
+}
+
+#[test]
+fn a_picture_that_waits_gets_its_bytes_when_the_same_one_is_inserted_here() {
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G'].into_iter().chain((0..500u32).map(|i| (i * 11) as u8)).collect();
+    let insert = |at: &str| json!({"base64": gridcraft_engine::io::base64_encode(&png), "at": at});
+    let mut p = room(2);
+    p[0].run("insert.picture", insert("B2")).unwrap();
+    p[0].link.take_media();
+    let update = p[0].link.take_local().expect("an update");
+    let doc = p[1].doc;
+    p[1].s.collab_import(doc, &update).unwrap();
+    assert_eq!(p[1].link.missing_media().len(), 1);
+    p[1].run("insert.picture", insert("F2")).unwrap();
+    p[1].s.collab_sync();
+    p[1].check("the same picture");
+    assert!(p[1].link.missing_media().is_empty());
+    let images = &p[1].wb().sheets[0].images;
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|i| *i.data == png), "the waiting copy has its bytes");
 }
 
 #[test]

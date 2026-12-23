@@ -219,9 +219,10 @@ fn span_of(axis: &Axis, (lo, hi): (&str, &str), moved: (Option<Option<u32>>, Opt
     (first <= last && last < max).then_some((first, last))
 }
 
-fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost, found: &mut Found) -> Option<Option<Reference>> {
+fn decode_ref(text: &str, host: Option<&SheetLines<'_>>, book: &Book<'_>, to: Rehost, found: &mut Found) -> Option<Option<Reference>> {
     let (sheet, body) = text.split_once('!')?;
     let (lines, sel) = if sheet.is_empty() {
+        let Some(host) = host else { return Some(None) };
         (host, SheetSel::Current)
     } else {
         match book.by_id(sheet) {
@@ -290,18 +291,19 @@ fn decode_ref(text: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost, fo
     Some(Some(Reference { sheet: sel, kind }))
 }
 
-/// The text of `form`, and whether it names a line that doesn't show.
-pub(crate) fn decode(form: &str, host: &SheetLines<'_>, book: &Book<'_>) -> Option<(String, bool)> {
+/// The text of `form`, and whether it names a line that doesn't show. There is no `host` when the
+/// room has no sheets.
+pub(crate) fn decode(form: &str, host: Option<&SheetLines<'_>>, book: &Book<'_>) -> Option<(String, bool)> {
     read(form, host, book, Rehost::default()).map(|(text, found)| (text, found.fragile))
 }
 
 /// The text of a form [`encode_at`] made, and whether a reference in it was placed by its distance
 /// alone though lines that moved since may have changed that distance.
 pub(crate) fn decode_at(form: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost) -> Option<(String, bool)> {
-    read(form, host, book, to).map(|(text, found)| (text, found.guessed))
+    read(form, Some(host), book, to).map(|(text, found)| (text, found.guessed))
 }
 
-fn read(form: &str, host: &SheetLines<'_>, book: &Book<'_>, to: Rehost) -> Option<(String, Found)> {
+fn read(form: &str, host: Option<&SheetLines<'_>>, book: &Book<'_>, to: Rehost) -> Option<(String, Found)> {
     let (n, rest) = form.split_once('|')?;
     let n: usize = n.parse().ok()?;
     let mut parts = rest.splitn(n.checked_add(1)?, '|');
@@ -361,7 +363,7 @@ mod tests {
             let expr = gridcraft_formula::parse(text).expect("parses");
             let printed = gridcraft_formula::print(&expr);
             match encode(&printed, Some(&expr), host, &book) {
-                Some(form) => assert_eq!(decode(&form, host, &book), Some((printed.clone(), false)), "{form}"),
+                Some(form) => assert_eq!(decode(&form, Some(host), &book), Some((printed.clone(), false)), "{form}"),
                 None => assert!(text.contains("Nowhere") || text == "B2:A1" || text.contains(".:"), "{text} kept as A1"),
             }
         }
@@ -388,11 +390,11 @@ mod tests {
         }
         rows.rebuild();
         let book2 = book(&rows, &cols);
-        assert_eq!(decode(&form, &book2.sheets[0], &book2), Some(("SUM(A4:A7)+A6+$5:$6".to_string(), false)));
+        assert_eq!(decode(&form, Some(&book2.sheets[0]), &book2), Some(("SUM(A4:A7)+A6+$5:$6".to_string(), false)));
         rows.set_deleted(Line::Orig(3), true);
         rows.set_deleted(Line::Orig(4), true);
         rows.rebuild();
         let book3 = book(&rows, &cols);
-        assert_eq!(decode(&form, &book3.sheets[0], &book3), Some(("SUM(A4:A5)+#REF!+$5:$5".to_string(), true)));
+        assert_eq!(decode(&form, Some(&book3.sheets[0]), &book3), Some(("SUM(A4:A5)+#REF!+$5:$5".to_string(), true)));
     }
 }

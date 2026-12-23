@@ -42,6 +42,8 @@ pub const NAME_REPLACED: &str = "Someone else changed a defined name you changed
 pub const RANGES_MAY_BE_OFF: &str = "Rows or columns were inserted or deleted while a chart, rule, table or other object on the same sheet was being changed. Check the ranges it uses.";
 pub const CELLS_MOVED: &str =
     "Someone sorted or moved cells on a sheet you were editing at the same time. Check that your edits are where you expect them.";
+pub const EDIT_GONE_WITH_LINE: &str =
+    "Someone deleted or moved a row or column while you were editing a cell in it, and your edit went with it. Enter it again if it is still needed.";
 
 pub fn notice_text(n: Notice) -> &'static str {
     match n {
@@ -50,6 +52,7 @@ pub fn notice_text(n: Notice) -> &'static str {
         Notice::NameReplaced => NAME_REPLACED,
         Notice::RangesMayBeOff => RANGES_MAY_BE_OFF,
         Notice::CellsMoved => CELLS_MOVED,
+        Notice::EditGoneWithLine => EDIT_GONE_WITH_LINE,
     }
 }
 
