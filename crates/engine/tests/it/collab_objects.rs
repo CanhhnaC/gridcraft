@@ -832,6 +832,25 @@ fn a_line_deleted_by_one_who_saw_the_edit_tells_no_one_whoever_inserted_it() {
 }
 
 #[test]
+fn of_two_deletes_around_an_edit_only_the_one_that_took_its_line_counts() {
+    for (first, second, lost) in [("7", "2", false), ("2", "6", true)] {
+        let mut p = room(2);
+        p[0].run("range.setValues", json!({"range": "A1", "values": [[1], [2], [3], [4], [5], [6], [7], [8]]})).unwrap();
+        exchange(&mut p);
+        p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+        let typing = p[1].take().unwrap();
+        p[0].run("home.deleteRows", json!({"rows": first})).unwrap();
+        p[0].receive(&typing);
+        p[0].run("home.deleteRows", json!({"rows": second})).unwrap();
+        exchange(&mut p);
+        same(&p);
+        let notice = if lost { vec![EDIT_GONE_WITH_LINE.to_string()] } else { Vec::new() };
+        assert_eq!(told(&mut p[1]), notice, "row {first}, then row {second}");
+        assert_eq!(told(&mut p[0]), Vec::<String>::new());
+    }
+}
+
+#[test]
 fn an_edit_sent_after_the_delete_came_in_unseen_still_tells() {
     let mut p = room(2);
     p[0].run("range.setValues", json!({"range": "A1", "values": [[1], [2], [3]]})).unwrap();

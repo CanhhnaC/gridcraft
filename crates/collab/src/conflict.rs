@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use loro::{ContainerID, ID, LoroDoc, VersionVector};
+use loro::{ContainerID, ID, IdSpan, JsonMapOp, JsonOpContent, LoroDoc, VersionVector};
 
 use crate::axis::Line;
 use crate::schema::{self, Root};
@@ -78,10 +78,11 @@ fn remember(recent: &mut HashMap<String, VecDeque<ID>>, sheet: &str, id: ID) {
     }
 }
 
-/// A change another replica made, by its last op, with the roots it touched. Loro merges a
-/// replica's commits into one change while it imports nothing between them, so the change saw only
-/// what its first op saw, and a replica that saw its last op saw all of it.
+/// A change another replica made, by its first new op and its last op, with the roots it touched.
+/// Loro merges a replica's commits into one change while it imports nothing between them, so the
+/// change saw only what its first op saw, and a replica that saw its last op saw all of it.
 struct Arrived {
+    from: ID,
     last: ID,
     message: Option<std::sync::Arc<str>>,
     roots: Vec<String>,
@@ -115,6 +116,22 @@ fn taken_off_by(doc: &LoroDoc, at: &SheetLine) -> Option<(String, u64)> {
     let root = if doc.get_map(&*deleted).get(&key).is_some() { deleted } else { shown };
     let editor = doc.get_map(&*root).get_last_editor(&key)?;
     Some((root, editor))
+}
+
+/// The change among `changes`, all of one replica, that wrote each key of the map `root` last.
+fn last_writes(doc: &LoroDoc, root: &str, changes: &[&Arrived]) -> HashMap<String, ID> {
+    let mut out = HashMap::new();
+    for a in changes {
+        for op in doc.export_json_in_id_span(IdSpan::new(a.last.peer, a.from.counter, a.last.counter + 1)).into_iter().flat_map(|c| c.ops) {
+            if let (ContainerID::Root { name, .. }, JsonOpContent::Map(JsonMapOp::Insert { key, .. } | JsonMapOp::Delete { key })) =
+                (op.container, op.content)
+                && &*name == root
+            {
+                out.insert(key, a.last);
+            }
+        }
+    }
+    out
 }
 
 impl Tracker {
@@ -182,7 +199,7 @@ impl Tracker {
                     })
                     .collect();
                 at = end;
-                out.push(Arrived { last: ID::new(peer, end - 1), message: meta.message, roots });
+                out.push(Arrived { from, last: ID::new(peer, end - 1), message: meta.message, roots });
             }
         }
         self.known = now;
@@ -255,14 +272,13 @@ impl Tracker {
     /// Forgets the edits in lines that are gone, and returns whether someone who had not seen one
     /// of them took its line off the sheet.
     fn edit_went_with_line(&mut self, doc: &LoroDoc, arrived: &[Arrived], gone: impl Fn(&SheetLine) -> bool) -> bool {
-        // A replica's later changes saw all its earlier ones did: if any missed an edit, its first did.
-        let mut first: HashMap<(&str, u64), ID> = HashMap::new();
+        let mut changes: HashMap<(&str, u64), Vec<&Arrived>> = HashMap::new();
         let mut sheets: HashSet<&str> = HashSet::new();
         for a in arrived {
             for root in &a.roots {
                 if let Some(Root::Axis(sheet, _, _)) = schema::parse_root(root) {
                     sheets.insert(sheet);
-                    first.entry((root, a.last.peer)).or_insert(a.last);
+                    changes.entry((root, a.last.peer)).or_default().push(a);
                 }
             }
         }
@@ -270,12 +286,21 @@ impl Tracker {
             return false;
         }
         let mut told = false;
+        let mut written = HashMap::new();
         self.edited.retain(|line, (_, mine)| {
             if !sheets.contains(line.sheet.as_str()) || !gone(line) {
                 return true;
             }
             if !told && let Some((root, editor)) = taken_off_by(doc, line) {
-                told = first.get(&(root.as_str(), editor)).is_some_and(|change| !saw(doc, *change, *mine));
+                told = changes.get(&(root.as_str(), editor)).is_some_and(|changes| {
+                    // A replica's later changes saw all its earlier ones did.
+                    let missed = |a: &&Arrived| !saw(doc, a.last, *mine);
+                    if !changes.first().is_some_and(missed) || changes.last().is_some_and(missed) {
+                        return changes.first().is_some_and(missed);
+                    }
+                    let written = written.entry((root.clone(), editor)).or_insert_with(|| last_writes(doc, &root, changes));
+                    written.get(&line.line.key()).is_some_and(|change| !saw(doc, *change, *mine))
+                });
             }
             false
         });
