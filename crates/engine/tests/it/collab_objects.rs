@@ -648,7 +648,7 @@ fn an_entry_that_does_not_read_leaves_the_others_of_its_kind() {
 }
 
 #[test]
-fn many_table_blocks_over_every_column_fill_in_a_bounded_number() {
+fn a_table_block_gets_columns_in_step_with_what_it_holds() {
     let mut p = room(2);
     p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
     p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
@@ -656,8 +656,8 @@ fn many_table_blocks_over_every_column_fill_in_a_bounded_number() {
     let (map, _, mut block) = table_block(&p[1]);
     block["v"]["columns"] = json!([{"name": "h", "totals": "None"}]);
     block["v"]["col_keys"] = json!(["x"]);
-    for i in 0..60 {
-        let end = if i < 30 { 99 } else { 16_383 };
+    for i in 0..60usize {
+        let end = [20, 99, 1_000, 16_383][i % 4];
         block["v"]["id"] = json!(i + 10);
         block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": end}});
         map.insert(&format!("tables/z.{i}"), block.to_string()).unwrap();
@@ -666,7 +666,10 @@ fn many_table_blocks_over_every_column_fill_in_a_bounded_number() {
     let update = p[1].link.take_local().expect("an update");
     p[0].receive(&update);
     let filled = |q: &Peer| q.wb().sheets[0].tables.iter().map(|t| t.columns.len()).sum::<usize>();
-    assert!((900..1200).contains(&filled(&p[0])), "{}", filled(&p[0]));
+    let few = 2 + 15 * 21 + 45;
+    assert_eq!(filled(&p[0]), few);
+    p[0].run("home.insertRows", json!({"rows": "9"})).unwrap();
+    assert_eq!(filled(&p[0]), few);
     let late = Peer::join(&p[0].snapshot());
     assert_eq!(View::of(p[0].wb()).difference(&View::of(late.wb())), None);
 }

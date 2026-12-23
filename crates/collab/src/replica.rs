@@ -1457,7 +1457,12 @@ impl Replica {
                 Some(o) => fields::sheet_changes(o, sheet),
                 None => SHEET_REST.to_vec(),
             };
-            let (json, old_json) = (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default());
+            // Not on a plain keystroke: a sheet can have a hundred thousand merged areas.
+            let (json, old_json) = if keys.is_empty() && sheet_edits.is_empty() && !reads_moved {
+                Default::default()
+            } else {
+                (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default())
+            };
             if !keys.contains(&"merges") && !sheet_edits.is_empty() && self.keys.get(id).is_some_and(|k| k.contains_key(blocks::COLLAPSED)) {
                 keys.push("merges");
             }
