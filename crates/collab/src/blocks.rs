@@ -173,27 +173,19 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<
     let mut collapsed: Vec<Entry> = Vec::new();
     let mut media = lock(media);
     let id = host.id;
-    let mut blocks: Vec<(&'static str, String, f64, Json)> = Vec::new();
+    let mut walk = Walk::new(Dir::Decode, Some(host), book);
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        if let Some((z, v)) = read_block(untag(&text)) {
-            blocks.push((field, k.to_string(), z, v));
-        }
-    });
-    // Every replica has to stop filling in table columns at the same block.
-    blocks.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-    let mut walk = Walk::new(Dir::Decode, Some(host), book);
-    for (field, key, z, mut v) in blocks {
+        let Some((z, mut v)) = read_block(untag(&text)) else { return };
         let enc = media.resolved((id, field), v.clone());
         if walk.entry(field, &mut v) {
-            if !reads(field, &mut v) {
-                continue;
+            if reads(field, &mut v) {
+                found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v), enc));
             }
-            found.entry(field).or_default().push((z, key, media.resolved((id, field), v), enc));
         } else if field == "merges" && ranges::range_pos(&v).is_some() {
-            collapsed.push(Entry { key, z, enc });
+            collapsed.push(Entry { key: k.to_string(), z, enc });
         }
-    }
+    });
     let kept = walk.kept;
     let mut fields = Fields::new();
     let mut keys = ListKeys::new();
