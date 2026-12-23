@@ -1552,8 +1552,8 @@ impl Replica {
             if written.any {
                 self.pending.typed.insert(id.clone());
             }
-            self.pending.edited.extend(written.edited.into_iter().map(|(is_row, line)| SheetLine { sheet: id.clone(), is_row, line }));
             self.new_tiles.extend(written.new_tiles.into_iter().map(|t| (id.clone(), t)));
+            self.pending.edited.extend(written.edited.into_iter().map(|(is_row, line)| SheetLine { sheet: id.clone(), is_row, line }));
         }
         self.journal.mute(false);
         if !edits.is_empty() {
@@ -1598,7 +1598,7 @@ fn settle(
     });
     let mut w = Writer::new(doc, host.id, fragile, journal);
     for at in write {
-        w.put(host, at, sheet.cells.get(at), |c| cell_text(styles, table, c, host.id, book))?;
+        w.put(host, at, sheet.cells.get(at).map(|c| cell_text(styles, table, c, host.id, book)))?;
     }
     Ok(w.new_tiles)
 }
@@ -1624,25 +1624,34 @@ impl Flush<'_> {
         let mut w = Writer::new(self.doc, id, fragile, journal);
         let mut text = |c: &Cell| cell_text(styles, self.table, c, id, self.book);
         if self.edits.is_empty() {
+            let mut edited = (BTreeSet::new(), BTreeSet::new());
             for at in new.cells.diff(&old.cells) {
-                w.put(self.host, at, new.cells.get(at), &mut text)?;
+                let (was, cell) = (old.cells.get(at), new.cells.get(at));
+                if w.put(self.host, at, cell.map(&mut text))? && cell.is_some_and(|c| typed(c, was)) {
+                    edited.0.insert(at.row);
+                    edited.1.insert(at.col);
+                }
             }
-            return Ok(w.written());
+            // Columns last: when there are more lines than are remembered, those stay.
+            let rows = edited.0.iter().filter_map(|r| Some((true, self.host.rows.line_at(*r)?)));
+            let cols = edited.1.iter().filter_map(|c| Some((false, self.host.cols.line_at(*c)?)));
+            return Ok(Written { any: w.wrote, new_tiles: w.new_tiles, edited: rows.chain(cols).collect() });
         }
         for (at, cell) in new.cells.iter() {
             let prior = backward(at, self.edits).and_then(|p| old.cells.get(p));
             if !prior.is_some_and(|p| p == cell && cell.formula.is_none()) {
-                w.put(self.host, at, Some(cell), &mut text)?;
+                w.put(self.host, at, Some(text(cell)))?;
             }
         }
         for (q, _) in old.cells.iter() {
             if let Some(at) = forward(q, self.edits)
                 && new.cells.get(at).is_none()
             {
-                w.put(self.host, at, None, &mut text)?;
+                w.put(self.host, at, None)?;
             }
         }
-        Ok(w.written())
+        // Here most writes are cells that only shifted, not what the person typed.
+        Ok(Written { any: w.wrote, new_tiles: w.new_tiles, edited: Vec::new() })
     }
 
     fn formats(
@@ -1694,6 +1703,12 @@ impl Flush<'_> {
     }
 }
 
+/// Whether `cell` holds another value or formula than before, not only another format.
+fn typed(cell: &Cell, was: Option<&Cell>) -> bool {
+    let content = |c: &Cell| c.formula.is_some() || c.value != Value::Empty;
+    content(cell) && was.is_none_or(|w| w.formula != cell.formula || (cell.formula.is_none() && w.value != cell.value))
+}
+
 fn read_returned(
     doc: &LoroDoc,
     (host, book): (&SheetLines<'_>, &Book<'_>),
@@ -1729,9 +1744,9 @@ fn read_returned(
 
 struct Written {
     any: bool,
-    /// Lines a value or formula was written in; `true` for a row.
-    edited: BTreeSet<(bool, Line)>,
     new_tiles: Vec<String>,
+    /// Lines a value or formula was typed in; `true` for a row.
+    edited: Vec<(bool, Line)>,
 }
 
 struct Writer<'a> {
@@ -1742,33 +1757,17 @@ struct Writer<'a> {
     fragile: &'a mut HashSet<(Line, Line)>,
     journal: &'a mut Journal,
     wrote: bool,
-    edited: BTreeSet<(bool, Line)>,
     new_tiles: Vec<String>,
 }
 
 impl<'a> Writer<'a> {
     fn new(doc: &'a LoroDoc, id: &'a str, fragile: &'a mut HashSet<(Line, Line)>, journal: &'a mut Journal) -> Writer<'a> {
-        Writer {
-            doc,
-            id,
-            tiles: doc.get_map(&*schema::tiles_root(id)),
-            maps: HashMap::new(),
-            fragile,
-            journal,
-            wrote: false,
-            edited: BTreeSet::new(),
-            new_tiles: Vec::new(),
-        }
+        Writer { doc, id, tiles: doc.get_map(&*schema::tiles_root(id)), maps: HashMap::new(), fragile, journal, wrote: false, new_tiles: Vec::new() }
     }
 
-    fn written(self) -> Written {
-        Written { any: self.wrote, edited: self.edited, new_tiles: self.new_tiles }
-    }
-
-    fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, cell: Option<&Cell>, text: impl FnMut(&Cell) -> String) -> Result<(), Error> {
-        let content = cell.is_some_and(|c| c.formula.is_some() || c.value != Value::Empty);
-        let text = cell.map(text);
-        let (Some(row), Some(col)) = (lines.rows.line_at(at.row), lines.cols.line_at(at.col)) else { return Ok(()) };
+    /// Returns whether the document held something else.
+    fn put(&mut self, lines: &SheetLines<'_>, at: CellRef, text: Option<String>) -> Result<bool, Error> {
+        let (Some(row), Some(col)) = (lines.rows.line_at(at.row), lines.cols.line_at(at.col)) else { return Ok(false) };
         if !self.fragile.is_empty() {
             self.fragile.remove(&(row.clone(), col.clone()));
         }
@@ -1784,20 +1783,17 @@ impl<'a> Writer<'a> {
         let (map, root) = &self.maps[&tile];
         let was = undo::raw_string(map, &key);
         if undo::same(was.as_deref(), text.as_deref()) {
-            return Ok(());
+            return Ok(false);
         }
         self.wrote = true;
-        if content {
-            self.edited.insert((true, row));
-            self.edited.insert((false, col));
-        }
         let raw = self.journal.stamp(text, was.as_deref());
         let done = match &raw {
             Some(text) => loro(map.insert(&key, text.as_str())),
             None => loro(map.delete(&key)),
         };
         self.journal.record(root, &key, was, raw);
-        done
+        done?;
+        Ok(true)
     }
 }
 

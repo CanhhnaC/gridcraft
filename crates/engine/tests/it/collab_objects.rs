@@ -762,6 +762,84 @@ fn a_line_deleted_after_its_edit_was_seen_or_by_its_editor_too_tells_no_one() {
     }
 }
 
+fn told_nothing(p: &mut [Peer], what: &str) {
+    same(p);
+    for (i, q) in p.iter_mut().enumerate() {
+        assert_eq!(told(q), Vec::<String>::new(), "{what}: session {i}");
+    }
+}
+
+#[test]
+fn a_line_deleted_by_one_who_saw_the_edit_tells_no_one_whoever_inserted_it() {
+    let mut p = room(3);
+    p[0].run("home.insertRows", json!({"rows": "2"})).unwrap();
+    exchange(&mut p);
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    let typing = p[1].take().unwrap();
+    p[2].receive(&typing);
+    p[2].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    let delete = p[2].take().unwrap();
+    p[0].run("home.insertRows", json!({"rows": "7"})).unwrap();
+    let insert = p[0].take().unwrap();
+    p[1].receive(&delete);
+    p[1].receive(&insert);
+    p[0].receive(&typing);
+    p[0].receive(&delete);
+    p[2].receive(&insert);
+    told_nothing(&mut p, "the inserter had not seen the edit, the deleter had");
+
+    p[0].run("home.insertRows", json!({"rows": "9"})).unwrap();
+    p[1].run("cell.set", json!({"cell": "B4", "input": "typed"})).unwrap();
+    let typing = p[1].take().unwrap();
+    p[0].receive(&typing);
+    p[0].run("home.deleteRows", json!({"rows": "4"})).unwrap();
+    let both = p[0].take().unwrap();
+    p[1].receive(&both);
+    p[2].receive(&typing);
+    p[2].receive(&both);
+    told_nothing(&mut p, "one update holds a line edit from before the typing and the delete after it");
+
+    p[0].run("home.insertRows", json!({"rows": "2"})).unwrap();
+    exchange(&mut p);
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    p[0].run("home.insertRows", json!({"rows": "7"})).unwrap();
+    exchange(&mut p);
+    told_nothing(&mut p, "the typist deleted the line");
+}
+
+#[test]
+fn an_edit_sent_after_the_delete_came_in_unseen_still_tells() {
+    let mut p = room(2);
+    p[0].run("range.setValues", json!({"range": "A1", "values": [[1], [2], [3]]})).unwrap();
+    exchange(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    p[1].link.import(&p[0].take().unwrap()).unwrap();
+    p[1].run("cell.set", json!({"cell": "B2", "input": "typed"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(told(&mut p[1]), vec![EDIT_GONE_WITH_LINE.to_string()]);
+    assert_eq!(told(&mut p[0]), Vec::<String>::new());
+}
+
+#[test]
+fn cells_that_only_shifted_or_changed_format_are_no_lost_edits() {
+    for (command, params) in [
+        ("sheet.moveColumns", json!({"cols": "A:A", "before": 3})),
+        ("home.insertColumns", json!({"cols": "A"})),
+        ("home.bold", json!({"range": "A2"})),
+    ] {
+        let mut p = room(2);
+        p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, "=A1"], [5, 6]]})).unwrap();
+        exchange(&mut p);
+        p[0].run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        p[1].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+        exchange(&mut p);
+        same(&p);
+        assert!(!told(&mut p[0]).contains(&EDIT_GONE_WITH_LINE.to_string()), "{command}");
+    }
+}
+
 #[test]
 fn a_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
     let mut p = room(2);

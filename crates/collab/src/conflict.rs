@@ -37,10 +37,10 @@ pub enum Notice {
 
 const RECENT: usize = 16;
 
-/// Edited lines remembered: the loss of an edit older than these is not told.
+/// Edited lines remembered: the loss of an edit older than these may not be told.
 const RECENT_LINES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct SheetLine {
     pub sheet: String,
     pub is_row: bool,
@@ -54,7 +54,7 @@ pub(crate) struct Pending {
     pub placed: HashSet<String>,
     pub typed: HashSet<String>,
     /// Lines this replica wrote a value or formula in.
-    pub edited: BTreeSet<SheetLine>,
+    pub edited: Vec<SheetLine>,
     pub deleted: Vec<SheetLine>,
 }
 
@@ -65,7 +65,9 @@ pub(crate) struct Tracker {
     lines: HashMap<String, VecDeque<ID>>,
     placed: HashMap<String, VecDeque<ID>>,
     typed: HashMap<String, ID>,
-    edited: VecDeque<(SheetLine, ID)>,
+    /// The last edit in each line, with its place in the order of edits.
+    edited: HashMap<SheetLine, (u64, ID)>,
+    edits: u64,
 }
 
 fn remember(recent: &mut HashMap<String, VecDeque<ID>>, sheet: &str, id: ID) {
@@ -106,9 +108,13 @@ fn replaced(root: &str) -> Option<Notice> {
     }
 }
 
-fn last_deleted_or_shown_by(doc: &LoroDoc, peer: u64, at: &SheetLine) -> bool {
+/// The root whose last write for the line took it off its sheet, and who made that write.
+fn taken_off_by(doc: &LoroDoc, at: &SheetLine) -> Option<(String, u64)> {
     let [_, shown, deleted] = schema::axis_roots(&at.sheet, at.is_row);
-    [shown, deleted].iter().any(|root| doc.get_map(&**root).get_last_editor(&at.line.key()) == Some(peer))
+    let key = at.line.key();
+    let root = if doc.get_map(&*deleted).get(&key).is_some() { deleted } else { shown };
+    let editor = doc.get_map(&*root).get_last_editor(&key)?;
+    Some((root, editor))
 }
 
 impl Tracker {
@@ -134,11 +140,18 @@ impl Tracker {
             for sheet in pending.typed {
                 self.typed.insert(sheet, id);
             }
-            let excess = pending.edited.len().saturating_sub(RECENT_LINES);
-            self.edited.extend(pending.edited.into_iter().skip(excess).map(|line| (line, id)));
-            self.edited.drain(..self.edited.len().saturating_sub(RECENT_LINES));
-            if !pending.deleted.is_empty() {
-                self.edited.retain(|(line, _)| !pending.deleted.contains(line));
+            for line in pending.edited {
+                self.edits += 1;
+                self.edited.insert(line, (self.edits, id));
+            }
+            for line in &pending.deleted {
+                self.edited.remove(line);
+            }
+            if self.edited.len() > 2 * RECENT_LINES {
+                let mut order: Vec<u64> = self.edited.values().map(|(n, _)| *n).collect();
+                order.sort_unstable();
+                let oldest = order[order.len() - RECENT_LINES];
+                self.edited.retain(|_, (n, _)| *n >= oldest);
             }
         }
         if let Some(end) = vv.get(&peer) {
@@ -228,23 +241,44 @@ impl Tracker {
             for s in placed {
                 remember(&mut self.placed, s, id);
             }
-            if !lines.is_empty() {
-                let before = self.edited.len();
-                self.edited.retain(|(line, mine)| {
-                    !(lines.contains(line.sheet.as_str())
-                        && gone(line)
-                        && last_deleted_or_shown_by(doc, a.last.peer, line)
-                        && at_once(doc, id, *mine))
-                });
-                if self.edited.len() < before {
-                    out.insert(Notice::EditGoneWithLine);
-                }
-            }
             let moves = a.message.as_deref().and_then(|m| m.strip_prefix(schema::MOVES_MESSAGE));
             if moves.is_some_and(|ids| ids.split(',').any(|s| self.typed.get(s).is_some_and(|t| at_once(doc, id, *t)))) {
                 out.insert(Notice::CellsMoved);
             }
         }
+        if self.edit_went_with_line(doc, &arrived, gone) {
+            out.insert(Notice::EditGoneWithLine);
+        }
         out
+    }
+
+    /// Forgets the edits in lines that are gone, and returns whether someone who had not seen one
+    /// of them took its line off the sheet.
+    fn edit_went_with_line(&mut self, doc: &LoroDoc, arrived: &[Arrived], gone: impl Fn(&SheetLine) -> bool) -> bool {
+        // A replica's later changes saw all its earlier ones did: if any missed an edit, its first did.
+        let mut first: HashMap<(&str, u64), ID> = HashMap::new();
+        let mut sheets: HashSet<&str> = HashSet::new();
+        for a in arrived {
+            for root in &a.roots {
+                if let Some(Root::Axis(sheet, _, _)) = schema::parse_root(root) {
+                    sheets.insert(sheet);
+                    first.entry((root, a.last.peer)).or_insert(a.last);
+                }
+            }
+        }
+        if sheets.is_empty() {
+            return false;
+        }
+        let mut told = false;
+        self.edited.retain(|line, (_, mine)| {
+            if !sheets.contains(line.sheet.as_str()) || !gone(line) {
+                return true;
+            }
+            if !told && let Some((root, editor)) = taken_off_by(doc, line) {
+                told = first.get(&(root.as_str(), editor)).is_some_and(|change| !saw(doc, *change, *mine));
+            }
+            false
+        });
+        told
     }
 }
