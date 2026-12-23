@@ -648,6 +648,31 @@ fn an_entry_that_does_not_read_leaves_the_others_of_its_kind() {
 }
 
 #[test]
+fn a_line_edit_under_thousands_of_ranges_kept_as_positions_does_not_stall() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let (map, _, mut block) = table_block(&p[1]);
+    block["v"]["columns"] = json!([{"name": "h", "totals": "None"}]);
+    block["v"]["col_keys"] = json!(["x"]);
+    for i in 0..2000usize {
+        block["v"]["id"] = json!(i + 10);
+        block["v"]["name"] = json!(format!("T{i}"));
+        block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": 31}});
+        map.insert(&format!("tables/z.{i}"), block.to_string()).unwrap();
+    }
+    p[1].link.doc().commit();
+    let update = p[1].link.take_local().expect("an update");
+    p[0].s.collab_verify = false;
+    p[0].receive(&update);
+    assert_eq!(p[0].wb().sheets[0].tables.len(), 2001);
+    let started = std::time::Instant::now();
+    p[0].run("home.insertColumns", json!({"cols": "A"})).unwrap();
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
 fn a_table_block_gets_columns_in_step_with_what_it_holds() {
     let mut p = room(2);
     p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
