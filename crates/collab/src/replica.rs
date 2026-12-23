@@ -1138,7 +1138,7 @@ impl Replica {
                     let f = cell.formula.as_deref()?;
                     f.with_expr(|e| formula::encode(&f.text, Some(e), host_old, &old))
                         .flatten()
-                        .and_then(|form| formula::decode(&form, host_now, &now))
+                        .and_then(|form| formula::decode(&form, Some(host_now), &now))
                         .map(|(text, _)| text)
                 };
                 let text = after.and_then(|c| c.formula.as_deref()).map(|f| f.text.as_str());
@@ -2054,7 +2054,7 @@ fn cell_from(
 ) -> (Option<Cell>, bool) {
     let mut fragile = false;
     let Some(mut d) = cells::decode(text, |form| {
-        let (text, is) = formula::decode(form, host?, book)?;
+        let (text, is) = formula::decode(form, Some(host?), book)?;
         fragile = is;
         Some(text)
     }) else {

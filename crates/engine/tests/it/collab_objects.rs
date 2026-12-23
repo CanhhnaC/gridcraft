@@ -333,6 +333,29 @@ fn a_name_scoped_to_a_sheet_keeps_its_sheet_when_sheets_move_at_once() {
 }
 
 #[test]
+fn a_name_reads_as_a_lost_reference_when_every_sheet_is_deleted_at_once() {
+    let mut p = room(1);
+    p[0].run("home.insertSheet", json!({})).unwrap();
+    p[0].take();
+    let late = Peer::join(&p[0].snapshot());
+    p.push(late);
+    let kept = p[0].wb().sheets[1].name.clone();
+    for (peer, sheet) in p.iter_mut().zip([0, 1]) {
+        peer.run("sheet.activate", json!({"sheet": sheet})).unwrap();
+        peer.run("home.deleteSheet", json!({})).unwrap();
+    }
+    p[0].run("formulas.defineName", json!({"name": "Spot", "refersTo": format!("={kept}!$A$5")})).unwrap();
+    exchange(&mut p);
+    let formula = |q: &Peer| q.wb().names.iter().find(|n| n.name == "Spot").map(|n| n.formula.clone());
+    assert_eq!(formula(&p[0]).as_deref(), Some("#REF!"));
+    assert_eq!(formula(&p[1]).as_deref(), Some("#REF!"));
+    p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
+    exchange(&mut p);
+    assert_eq!(formula(&p[1]).as_deref(), Some("#REF!"));
+    same(&p);
+}
+
+#[test]
 fn one_name_defined_at_once_keeps_one_definition_and_tells_the_other() {
     let mut p = room(2);
     quiet(&mut p);
@@ -914,6 +937,26 @@ fn copies_of_a_picture_hold_its_bytes_once_however_the_sheet_is_read() {
     shared(&p[1]);
     assert!(p[0].link.take_media().is_empty() && p[1].link.take_media().is_empty(), "the store has the picture");
     same(&p);
+}
+
+#[test]
+fn a_picture_that_waits_gets_its_bytes_when_the_same_one_is_inserted_here() {
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G'].into_iter().chain((0..500u32).map(|i| (i * 11) as u8)).collect();
+    let insert = |at: &str| json!({"base64": gridcraft_engine::io::base64_encode(&png), "at": at});
+    let mut p = room(2);
+    p[0].run("insert.picture", insert("B2")).unwrap();
+    p[0].link.take_media();
+    let update = p[0].link.take_local().expect("an update");
+    let doc = p[1].doc;
+    p[1].s.collab_import(doc, &update).unwrap();
+    assert_eq!(p[1].link.missing_media().len(), 1);
+    p[1].run("insert.picture", insert("F2")).unwrap();
+    p[1].s.collab_sync();
+    p[1].check("the same picture");
+    assert!(p[1].link.missing_media().is_empty());
+    let images = &p[1].wb().sheets[0].images;
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|i| *i.data == png), "the waiting copy has its bytes");
 }
 
 #[test]
