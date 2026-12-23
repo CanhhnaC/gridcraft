@@ -851,6 +851,31 @@ fn of_two_deletes_around_an_edit_only_the_one_that_took_its_line_counts() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "integration test never compiled for wasm")]
+fn many_replicas_in_the_history_do_not_stall_the_search_for_a_lost_edit() {
+    let mut p = room(2);
+    let crowd = gridcraft_engine::collab::loro::LoroDoc::new();
+    crowd.import(&p[0].snapshot()).unwrap();
+    for i in 0..8000u64 {
+        crowd.set_peer_id(1_000_000 + i).unwrap();
+        crowd.get_map("crowd").insert(&i.to_string(), true).unwrap();
+        crowd.commit();
+    }
+    let crowd = crowd.export(gridcraft_engine::collab::loro::ExportMode::all_updates()).unwrap();
+    p.iter_mut().for_each(|q| q.receive(&crowd));
+    let rows: Vec<[u32; 1]> = (0..8000).map(|r| [r]).collect();
+    p[1].run("range.setValues", json!({"range": "A1", "values": rows})).unwrap();
+    let typing = p[1].take().unwrap();
+    p[0].receive(&typing);
+    p[0].run("home.deleteRows", json!({"rows": "1:8000"})).unwrap();
+    let delete = p[0].take().unwrap();
+    let start = std::time::Instant::now();
+    p[1].receive(&delete);
+    assert!(start.elapsed().as_secs() < 5, "the delete took {:?}", start.elapsed());
+    assert_eq!(told(&mut p[1]), Vec::<String>::new());
+}
+
+#[test]
 fn an_edit_sent_after_the_delete_came_in_unseen_still_tells() {
     let mut p = room(2);
     p[0].run("range.setValues", json!({"range": "A1", "values": [[1], [2], [3]]})).unwrap();

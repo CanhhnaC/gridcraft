@@ -18,7 +18,7 @@ use serde_json::Value as Json;
 use crate::axis::{self, Axis, Line};
 use crate::blocks::{self, Blocks, Entry, ListKeys, map_string};
 use crate::cells;
-use crate::conflict::{Notice, Pending, SheetLine, Tracker};
+use crate::conflict::{Notice, Pending, Tracker};
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS, SHEET_REST, WORKBOOK_REST};
 use crate::formula::{self, Book, SheetLines};
 use crate::media::Media;
@@ -760,7 +760,7 @@ impl Replica {
                 &self.link.doc,
                 &inbox.changed,
                 |sheet| self.kept.get(sheet).is_some_and(|n| *n > 0),
-                |at| self.lines.get(&at.sheet).is_some_and(|l| l.axis(at.is_row).index_of(&at.line).is_none()),
+                |sheet, rows| self.lines.get(sheet).map(|l| l.axis(rows)),
             );
             for (id, keys) in &self.keys {
                 let differing = keys.get(blocks::SHADOWED).into_iter().flatten().filter(|e| !e.enc.is_null());
@@ -1248,7 +1248,7 @@ impl Replica {
             loro(map.insert(&key, true))?;
             self.journal.record(&schema::axis_roots(&id, rows)[if shown { 1 } else { 2 }], &key, was, Some("1".into()));
             if !shown {
-                self.pending.deleted.push(SheetLine { sheet: id, is_row: rows, line });
+                self.pending.deleted.entry((id, rows)).or_default().insert(line);
             }
         }
         Ok(by_sheet)
@@ -1545,7 +1545,11 @@ impl Replica {
                 self.pending.typed.insert(id.clone());
             }
             self.new_tiles.extend(written.new_tiles.into_iter().map(|t| (id.clone(), t)));
-            self.pending.edited.extend(written.edited.into_iter().map(|(is_row, line)| SheetLine { sheet: id.clone(), is_row, line }));
+            for (is_row, lines) in [(true, written.rows), (false, written.cols)] {
+                if !lines.is_empty() {
+                    self.pending.edited.push(((id.clone(), is_row), lines));
+                }
+            }
         }
         self.journal.mute(false);
         if !edits.is_empty() {
@@ -1625,9 +1629,9 @@ impl Flush<'_> {
                 }
             }
             // Columns last: when there are more lines than are remembered, those stay.
-            let rows = edited.0.iter().filter_map(|r| Some((true, self.host.rows.line_at(*r)?)));
-            let cols = edited.1.iter().filter_map(|c| Some((false, self.host.cols.line_at(*c)?)));
-            return Ok(Written { any: w.wrote, new_tiles: w.new_tiles, edited: rows.chain(cols).collect() });
+            let rows = edited.0.iter().filter_map(|r| self.host.rows.line_at(*r)).collect();
+            let cols = edited.1.iter().filter_map(|c| self.host.cols.line_at(*c)).collect();
+            return Ok(Written { any: w.wrote, new_tiles: w.new_tiles, rows, cols });
         }
         for (at, cell) in new.cells.iter() {
             let prior = backward(at, self.edits).and_then(|p| old.cells.get(p));
@@ -1643,7 +1647,7 @@ impl Flush<'_> {
             }
         }
         // Here most writes are cells that only shifted, not what the person typed.
-        Ok(Written { any: w.wrote, new_tiles: w.new_tiles, edited: Vec::new() })
+        Ok(Written { any: w.wrote, new_tiles: w.new_tiles, rows: Vec::new(), cols: Vec::new() })
     }
 
     fn formats(
@@ -1737,8 +1741,9 @@ fn read_returned(
 struct Written {
     any: bool,
     new_tiles: Vec<String>,
-    /// Lines a value or formula was typed in; `true` for a row.
-    edited: Vec<(bool, Line)>,
+    /// Lines a value or formula was typed in.
+    rows: Vec<Line>,
+    cols: Vec<Line>,
 }
 
 struct Writer<'a> {

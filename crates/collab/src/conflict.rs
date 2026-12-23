@@ -10,7 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use loro::{ContainerID, ID, IdSpan, JsonMapOp, JsonOpContent, LoroDoc, VersionVector};
 
-use crate::axis::Line;
+use crate::axis::{Axis, Line};
 use crate::schema::{self, Root};
 
 /// Something a replica tells its person after an apply.
@@ -40,12 +40,13 @@ const RECENT: usize = 16;
 /// Edited lines remembered: the loss of an edit older than these may not be told.
 const RECENT_LINES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct SheetLine {
-    pub sheet: String,
-    pub is_row: bool,
-    pub line: Line,
-}
+/// The most changes looked up, and the most ops read, to judge the edits lost in one apply: a room
+/// member can make each lookup and op cost others time. Past them a loss is not told.
+const MAX_JUDGED: usize = 64;
+const MAX_JUDGED_OPS: i32 = 50_000;
+
+/// The rows (`true`) or columns of a sheet, by its id.
+type AxisOf = (String, bool);
 
 #[derive(Default)]
 pub(crate) struct Pending {
@@ -54,8 +55,8 @@ pub(crate) struct Pending {
     pub placed: HashSet<String>,
     pub typed: HashSet<String>,
     /// Lines this replica wrote a value or formula in.
-    pub edited: Vec<SheetLine>,
-    pub deleted: Vec<SheetLine>,
+    pub edited: Vec<(AxisOf, Vec<Line>)>,
+    pub deleted: HashMap<AxisOf, HashSet<Line>>,
 }
 
 #[derive(Default)]
@@ -66,7 +67,7 @@ pub(crate) struct Tracker {
     placed: HashMap<String, VecDeque<ID>>,
     typed: HashMap<String, ID>,
     /// The last edit in each line, with its place in the order of edits.
-    edited: HashMap<SheetLine, (u64, ID)>,
+    edited: HashMap<AxisOf, HashMap<Line, (u64, ID)>>,
     edits: u64,
 }
 
@@ -109,29 +110,46 @@ fn replaced(root: &str) -> Option<Notice> {
     }
 }
 
-/// The root whose last write for the line took it off its sheet, and who made that write.
-fn taken_off_by(doc: &LoroDoc, at: &SheetLine) -> Option<(String, u64)> {
-    let [_, shown, deleted] = schema::axis_roots(&at.sheet, at.is_row);
-    let key = at.line.key();
-    let root = if doc.get_map(&*deleted).get(&key).is_some() { deleted } else { shown };
-    let editor = doc.get_map(&*root).get_last_editor(&key)?;
-    Some((root, editor))
+/// Finds out what other replicas had seen of this one's edits.
+struct Judge<'a> {
+    doc: &'a LoroDoc,
+    /// How many of this replica's ops each change saw.
+    seen: HashMap<ID, i32>,
+    ops: i32,
 }
 
-/// The change among `changes`, all of one replica, that wrote each key of the map `root` last.
-fn last_writes(doc: &LoroDoc, root: &str, changes: &[&Arrived]) -> HashMap<String, ID> {
-    let mut out = HashMap::new();
-    for a in changes {
-        for op in doc.export_json_in_id_span(IdSpan::new(a.last.peer, a.from.counter, a.last.counter + 1)).into_iter().flat_map(|c| c.ops) {
-            if let (ContainerID::Root { name, .. }, JsonOpContent::Map(JsonMapOp::Insert { key, .. } | JsonMapOp::Delete { key })) =
-                (op.container, op.content)
-                && &*name == root
-            {
-                out.insert(key, a.last);
+impl Judge<'_> {
+    fn missed(&mut self, change: ID, mine: ID) -> bool {
+        if !self.seen.contains_key(&change) {
+            if self.seen.len() >= MAX_JUDGED {
+                return false;
+            }
+            let vv = self.doc.get_change(change).and_then(|c| self.doc.frontiers_to_vv(&c.deps));
+            self.seen.insert(change, vv.map_or(i32::MAX, |vv| vv.get(&self.doc.peer_id()).copied().unwrap_or(0)));
+        }
+        mine.counter >= self.seen[&change]
+    }
+
+    /// The change among `changes`, all of one replica, that wrote each key of the map `root` last.
+    fn last_writes(&mut self, root: &str, changes: &[&Arrived]) -> HashMap<String, ID> {
+        let mut out = HashMap::new();
+        for a in changes {
+            self.ops = self.ops.saturating_add(a.last.counter - a.from.counter + 1);
+            if self.ops > MAX_JUDGED_OPS {
+                return HashMap::new();
+            }
+            let span = IdSpan::new(a.last.peer, a.from.counter, a.last.counter + 1);
+            for op in self.doc.export_json_in_id_span(span).into_iter().flat_map(|c| c.ops) {
+                if let (ContainerID::Root { name, .. }, JsonOpContent::Map(JsonMapOp::Insert { key, .. } | JsonMapOp::Delete { key })) =
+                    (op.container, op.content)
+                    && &*name == root
+                {
+                    out.insert(key, a.last);
+                }
             }
         }
+        out
     }
-    out
 }
 
 impl Tracker {
@@ -157,19 +175,25 @@ impl Tracker {
             for sheet in pending.typed {
                 self.typed.insert(sheet, id);
             }
-            for line in pending.edited {
-                self.edits += 1;
-                self.edited.insert(line, (self.edits, id));
+            for (axis, lines) in pending.edited {
+                let edited = self.edited.entry(axis).or_default();
+                for line in lines {
+                    self.edits += 1;
+                    edited.insert(line, (self.edits, id));
+                }
             }
-            for line in &pending.deleted {
-                self.edited.remove(line);
+            for (axis, lines) in &pending.deleted {
+                if let Some(edited) = self.edited.get_mut(axis) {
+                    edited.retain(|line, _| !lines.contains(line));
+                }
             }
-            if self.edited.len() > 2 * RECENT_LINES {
-                let mut order: Vec<u64> = self.edited.values().map(|(n, _)| *n).collect();
+            if self.edited.values().map(HashMap::len).sum::<usize>() > 2 * RECENT_LINES {
+                let mut order: Vec<u64> = self.edited.values().flat_map(HashMap::values).map(|(n, _)| *n).collect();
                 order.sort_unstable();
                 let oldest = order[order.len() - RECENT_LINES];
-                self.edited.retain(|_, (n, _)| *n >= oldest);
+                self.edited.values_mut().for_each(|lines| lines.retain(|_, (n, _)| *n >= oldest));
             }
+            self.edited.retain(|_, lines| !lines.is_empty());
         }
         if let Some(end) = vv.get(&peer) {
             self.known.insert(peer, *end);
@@ -212,12 +236,12 @@ impl Tracker {
         entries.filter(|key| self.mine.remove(&(root.to_string(), key.to_string())).is_some()).count() > 0
     }
 
-    pub fn notices(
+    pub fn notices<'a>(
         &mut self,
         doc: &LoroDoc,
         changed: &[(String, String)],
         drifts: impl Fn(&str) -> bool,
-        gone: impl Fn(&SheetLine) -> bool,
+        axis: impl Fn(&str, bool) -> Option<&'a Axis>,
     ) -> BTreeSet<Notice> {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();
@@ -263,7 +287,7 @@ impl Tracker {
                 out.insert(Notice::CellsMoved);
             }
         }
-        if self.edit_went_with_line(doc, &arrived, gone) {
+        if self.edit_went_with_line(doc, &arrived, axis) {
             out.insert(Notice::EditGoneWithLine);
         }
         out
@@ -271,39 +295,46 @@ impl Tracker {
 
     /// Forgets the edits in lines that are gone, and returns whether someone who had not seen one
     /// of them took its line off the sheet.
-    fn edit_went_with_line(&mut self, doc: &LoroDoc, arrived: &[Arrived], gone: impl Fn(&SheetLine) -> bool) -> bool {
-        let mut changes: HashMap<(&str, u64), Vec<&Arrived>> = HashMap::new();
+    fn edit_went_with_line<'a>(&mut self, doc: &LoroDoc, arrived: &[Arrived], axis: impl Fn(&str, bool) -> Option<&'a Axis>) -> bool {
+        let mut changes: HashMap<&str, HashMap<u64, Vec<&Arrived>>> = HashMap::new();
         let mut sheets: HashSet<&str> = HashSet::new();
         for a in arrived {
             for root in &a.roots {
                 if let Some(Root::Axis(sheet, _, _)) = schema::parse_root(root) {
                     sheets.insert(sheet);
-                    changes.entry((root, a.last.peer)).or_default().push(a);
+                    changes.entry(root).or_default().entry(a.last.peer).or_default().push(a);
                 }
             }
         }
-        if sheets.is_empty() {
-            return false;
-        }
+        let mut judge = Judge { doc, seen: HashMap::new(), ops: 0 };
         let mut told = false;
-        let mut written = HashMap::new();
-        self.edited.retain(|line, (_, mine)| {
-            if !sheets.contains(line.sheet.as_str()) || !gone(line) {
-                return true;
-            }
-            if !told && let Some((root, editor)) = taken_off_by(doc, line) {
-                told = changes.get(&(root.as_str(), editor)).is_some_and(|changes| {
-                    // A replica's later changes saw all its earlier ones did.
-                    let missed = |a: &&Arrived| !saw(doc, a.last, *mine);
-                    if !changes.first().is_some_and(missed) || changes.last().is_some_and(missed) {
-                        return changes.first().is_some_and(missed);
-                    }
-                    let written = written.entry((root.clone(), editor)).or_insert_with(|| last_writes(doc, &root, changes));
-                    written.get(&line.line.key()).is_some_and(|change| !saw(doc, *change, *mine))
-                });
-            }
-            false
-        });
+        for ((sheet, is_row), lines) in &mut self.edited {
+            let Some(axis) = axis(sheet, *is_row).filter(|_| sheets.contains(sheet.as_str())) else { continue };
+            let [_, shown, deleted] = schema::axis_roots(sheet, *is_row);
+            let roots = [deleted, shown].map(|root| (doc.get_map(&*root), changes.get(root.as_str()), root));
+            let mut written = HashMap::new();
+            lines.retain(|line, (_, mine)| {
+                if axis.index_of(line).is_some() {
+                    return true;
+                }
+                if told {
+                    return false;
+                }
+                // The root whose last write for the line took it off the sheet, and who made that write.
+                let key = line.key();
+                let at = usize::from(roots[0].0.get(&key).is_none());
+                let (map, changes, root) = &roots[at];
+                let Some(editor) = map.get_last_editor(&key) else { return false };
+                let Some(changes) = changes.and_then(|c| c.get(&editor)) else { return false };
+                // A replica's later changes saw all its earlier ones did.
+                told = judge.missed(changes[0].last, *mine)
+                    && (judge.missed(changes[changes.len() - 1].last, *mine) || {
+                        let written = written.entry((at, editor)).or_insert_with(|| judge.last_writes(root, changes));
+                        written.get(&key).is_some_and(|change| judge.missed(*change, *mine))
+                    });
+                false
+            });
+        }
         told
     }
 }
