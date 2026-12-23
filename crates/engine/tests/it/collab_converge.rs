@@ -10,6 +10,7 @@
 //! the ones a full recalculation gives.
 //!
 //! - `GRIDCRAFT_COLLAB_SEEDS=200`: run more seeds (default 24).
+//! - `GRIDCRAFT_COLLAB_BASE=200`: the first of those seeds (default 0), to split a long run over processes.
 //! - `GRIDCRAFT_COLLAB_SEED=17`: replay one seed.
 //! - `GRIDCRAFT_COLLAB_STEPS=200`: steps per seed (default 60).
 
@@ -338,7 +339,10 @@ fn three_sessions_converge() {
     let steps = env("GRIDCRAFT_COLLAB_STEPS").map_or(60, |s| s as usize);
     let seeds: Vec<u64> = match env("GRIDCRAFT_COLLAB_SEED") {
         Some(seed) => vec![seed],
-        None => (0..env("GRIDCRAFT_COLLAB_SEEDS").unwrap_or(24)).collect(),
+        None => {
+            let base = env("GRIDCRAFT_COLLAB_BASE").unwrap_or(0);
+            (base..base + env("GRIDCRAFT_COLLAB_SEEDS").unwrap_or(24)).collect()
+        }
     };
     for seed in seeds {
         if let Err(e) = catch_unwind(AssertUnwindSafe(|| converge(seed, steps))) {

@@ -1,7 +1,8 @@
 //! Ranges kept inside objects while lines move: one session adds or changes an object whose JSON
 //! holds A1 ranges while another inserts or deletes rows and columns at the same time. Every
 //! session must end where a single session does that makes the object edit and then the line edit.
-//! `GRIDCRAFT_COLLAB_RANGE_SEEDS` sets how many seeds run, `GRIDCRAFT_COLLAB_RANGE_SEED` runs one.
+//! `GRIDCRAFT_COLLAB_RANGE_SEEDS` sets how many seeds run, `GRIDCRAFT_COLLAB_RANGE_BASE` the first of
+//! them (to split a long run over processes), `GRIDCRAFT_COLLAB_RANGE_SEED` runs one.
 
 use gridcraft_engine::Session;
 use gridcraft_engine::collab::View;
@@ -178,7 +179,8 @@ fn lines_moving_while_an_object_is_edited_leave_every_range_where_one_session_wo
         return;
     }
     let seeds = env("GRIDCRAFT_COLLAB_RANGE_SEEDS").unwrap_or(300);
-    let compared = (0..seeds).filter(|seed| run_seed(*seed)).count();
+    let base = env("GRIDCRAFT_COLLAB_RANGE_BASE").unwrap_or(0);
+    let compared = (base..base + seeds).filter(|seed| run_seed(*seed)).count();
     eprintln!("{compared} of {seeds} seeds compared with a session that edits in turn");
     assert!(compared as u64 * 10 >= seeds * 9, "too many seeds left out");
 }
@@ -188,7 +190,8 @@ fn lines_moving_while_an_object_is_edited_leave_every_range_where_one_session_wo
 #[test]
 fn sessions_that_change_objects_and_lines_at_once_agree() {
     let seeds = env("GRIDCRAFT_COLLAB_RANGE_SEEDS").unwrap_or(100);
-    for seed in 0..seeds {
+    let base = env("GRIDCRAFT_COLLAB_RANGE_BASE").unwrap_or(0);
+    for seed in base..base + seeds {
         let mut rng = Rng::seeded(seed ^ 0x5eed);
         let mut a = Peer::seed(None);
         let elsewhere = [

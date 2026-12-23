@@ -31,7 +31,7 @@
 //! A floating object that moves and sizes with its cells keeps the size it was written with, so that
 //! size, too, counts as kept.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use gridcraft_core::{MAX_COLS, MAX_ROWS};
 use gridcraft_formula::{Expr, SheetSel};
@@ -577,25 +577,47 @@ pub(crate) fn list_after(
             Walk::new(Dir::Decode, Some(host), book).entry(field, &mut e).then_some(e)
         })
         .collect();
-    let mut used = vec![false; was.len()];
-    let mut out: Vec<(Option<usize>, Json, bool)> = Vec::with_capacity(items.len());
-    for item in items {
-        match (0..was.len()).find(|j| !used[*j] && read[*j].as_ref() == Some(item)) {
-            Some(j) => {
-                used[j] = true;
-                out.push((Some(j), was[j].clone(), false));
-            }
-            None => {
-                let mut e = item.clone();
-                Walk::new(Dir::Encode, Some(host), book).entry(field, &mut e);
-                out.push((None, e, false));
-            }
+    // Looked up, not compared pairwise: a line edit can move every range of a list of thousands.
+    let mut at: HashMap<&Json, VecDeque<usize>> = HashMap::new();
+    for (j, e) in read.iter().enumerate() {
+        if let Some(e) = e {
+            at.entry(e).or_default().push_back(j);
         }
     }
-    for j in (0..was.len()).filter(|j| !used[*j] && read[*j].is_none()) {
-        let at = out.iter().rposition(|(k, ..)| k.is_some_and(|k| k < j)).map_or(0, |p| p + 1);
-        out.insert(at, (Some(j), was[j].clone(), true));
+    let kept: Vec<Option<usize>> = items.iter().map(|item| at.get_mut(item)?.pop_front()).collect();
+    let mut place: Vec<Option<usize>> = vec![None; was.len()];
+    for (i, j) in kept.iter().enumerate() {
+        if let Some(j) = j {
+            place[*j] = Some(i + 1);
+        }
     }
-    let hidden = out.iter().enumerate().filter(|(_, o)| o.2).map(|(i, _)| i).collect();
-    (old_enc, Json::Array(out.into_iter().map(|(_, e, _)| e).collect()), hidden)
+    // An unseen entry goes behind the last of the kept entries that were before it.
+    let mut unseen: Vec<Vec<usize>> = vec![Vec::new(); items.len() + 1];
+    let mut behind = 0;
+    for (j, e) in read.iter().enumerate() {
+        match place[j] {
+            Some(i) => behind = behind.max(i),
+            None if e.is_none() => unseen[behind].push(j),
+            None => {}
+        }
+    }
+    let mut out: Vec<Json> = Vec::with_capacity(items.len());
+    let mut hidden = Vec::new();
+    for (i, unseen) in unseen.into_iter().enumerate() {
+        if let Some(before) = i.checked_sub(1) {
+            out.push(match kept[before] {
+                Some(j) => was[j].clone(),
+                None => {
+                    let mut e = items[before].clone();
+                    Walk::new(Dir::Encode, Some(host), book).entry(field, &mut e);
+                    e
+                }
+            });
+        }
+        for j in unseen {
+            hidden.push(out.len());
+            out.push(was[j].clone());
+        }
+    }
+    (old_enc, Json::Array(out), hidden)
 }
