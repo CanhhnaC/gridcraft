@@ -160,7 +160,7 @@ impl Media {
     fn keep(&mut self, hash: &str, bytes: impl FnOnce() -> Arc<Vec<u8>>) {
         if !self.bytes.contains_key(hash) {
             self.outbox.push(hash.to_string());
-            self.bytes.insert(hash.to_string(), bytes());
+            self.arrive(hash, bytes());
         }
     }
 
@@ -171,11 +171,15 @@ impl Media {
         if sha256_hex(&bytes) != hash {
             return false;
         }
+        self.arrive(hash, Arc::new(bytes));
+        true
+    }
+
+    fn arrive(&mut self, hash: &str, bytes: Arc<Vec<u8>>) {
         if let Some(at) = self.missing.remove(hash) {
             self.arrived.extend(at);
         }
-        self.bytes.insert(hash.to_string(), Arc::new(bytes));
-        true
+        self.bytes.insert(hash.to_string(), bytes);
     }
 
     pub fn take_outbox(&mut self) -> Vec<(String, Arc<Vec<u8>>)> {
