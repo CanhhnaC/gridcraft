@@ -1,6 +1,6 @@
 //! What a replica tells its person when two changes made at once didn't both land as their authors
 //! meant: the document kept someone else's version of a block this replica wrote, a
-//! sheet's objects were written without a row or column inserted or deleted at the same time, or
+//! sheet's objects hold a position or a size no line id can name while its rows or columns moved, or
 //! cells were sorted or moved while this replica typed on the sheet.
 //!
 //! "At the same time" is read from the document's history: a change saw another when the other is
@@ -25,7 +25,7 @@ pub enum Notice {
     /// other definition was kept.
     NameReplaced,
     /// Rows or columns were inserted or deleted on a sheet while someone changed its objects or
-    /// settings: ranges in those may point at the old places.
+    /// settings, and a position or a size in those couldn't be kept by line id: it may be the old one.
     RangesMayBeOff,
     /// Someone sorted or moved cells on a sheet this person was typing on at the same time.
     CellsMoved,
@@ -147,7 +147,13 @@ impl Tracker {
         out
     }
 
-    pub fn notices(&mut self, doc: &LoroDoc, changed: &[(String, String)]) -> BTreeSet<Notice> {
+    /// Whether this replica wrote one of `entries` (keys under `root`), which others' versions now
+    /// hide. Tells of each once.
+    pub fn hidden<'k>(&mut self, root: &str, entries: impl Iterator<Item = &'k str>) -> bool {
+        entries.filter(|key| self.mine.remove(&(root.to_string(), key.to_string())).is_some()).count() > 0
+    }
+
+    pub fn notices(&mut self, doc: &LoroDoc, changed: &[(String, String)], drifts: impl Fn(&str) -> bool) -> BTreeSet<Notice> {
         let arrived = self.arrived(doc);
         let mut out = BTreeSet::new();
         for (root, key) in changed {
@@ -178,7 +184,7 @@ impl Tracker {
             }
             let id = a.last;
             let off = |recent: &HashMap<String, VecDeque<ID>>, sheet: &str| recent.get(sheet).is_some_and(|q| q.iter().any(|o| at_once(doc, id, *o)));
-            if lines.iter().any(|s| off(&self.placed, s)) || placed.iter().any(|s| off(&self.lines, s)) {
+            if lines.iter().any(|s| drifts(s) && off(&self.placed, s)) || placed.iter().any(|s| drifts(s) && off(&self.lines, s)) {
                 out.insert(Notice::RangesMayBeOff);
             }
             for s in lines {

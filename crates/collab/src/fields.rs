@@ -14,8 +14,13 @@
 
 use std::sync::Arc;
 
+use gridcraft_core::RangeRef;
 use gridcraft_model::preserved::{Preserved, PreservedXml};
-use gridcraft_model::{CellStore, LineInfo, Sheet, StyleTable, Workbook};
+use gridcraft_model::{
+    CellPicture, CellStore, Chart, Comment, CondFormat, DefinedName, EditRange, FormControl, Hyperlink, Image, LineInfo, PivotTable, Shape, Sheet,
+    Slicer, Sparkline, StyleTable, Table, Validation, Workbook,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 
 use crate::styles::Styles;
@@ -56,11 +61,39 @@ pub(crate) const SHEET_REST: &[&str] = &[
 ];
 
 pub(crate) const SHEET_LISTS: &[&str] =
-    &["cond_formats", "validations", "tables", "charts", "images", "shapes", "sparklines", "slicers", "controls", "pivots", "edit_ranges"];
+    &["merges", "cond_formats", "validations", "tables", "charts", "images", "shapes", "sparklines", "slicers", "controls", "pivots", "edit_ranges"];
 
 pub(crate) const SHEET_ATTACHED: &[&str] = &["cell_pictures", "comments", "hyperlinks"];
 
 pub(crate) const NAMES_FIELD: &str = "names";
+
+/// Whether an entry of the list or attached field `field`, or a defined name, reads as one. Undo can
+/// leave an entry with only some of its attributes, and one entry that doesn't read would take the
+/// field's others with it ([`overlay`]).
+pub(crate) fn reads(field: &str, v: &Json) -> bool {
+    fn as_a<'a, T: Deserialize<'a>>(v: &'a Json) -> bool {
+        T::deserialize(v).is_ok()
+    }
+    match field {
+        "merges" => as_a::<RangeRef>(v),
+        "cond_formats" => as_a::<CondFormat>(v),
+        "validations" => as_a::<Validation>(v),
+        "tables" => as_a::<Table>(v),
+        "charts" => as_a::<Chart>(v),
+        "images" => as_a::<Image>(v),
+        "shapes" => as_a::<Shape>(v),
+        "sparklines" => as_a::<Sparkline>(v),
+        "slicers" => as_a::<Slicer>(v),
+        "controls" => as_a::<FormControl>(v),
+        "pivots" => as_a::<PivotTable>(v),
+        "edit_ranges" => as_a::<EditRange>(v),
+        "cell_pictures" => as_a::<CellPicture>(v),
+        "comments" => as_a::<Comment>(v),
+        "hyperlinks" => as_a::<Hyperlink>(v),
+        NAMES_FIELD => as_a::<DefinedName>(v),
+        _ => true,
+    }
+}
 
 pub(crate) fn kept_whole(key: &str) -> bool {
     !SHEET_LISTS.contains(&key) && !SHEET_ATTACHED.contains(&key)
@@ -372,7 +405,9 @@ fn overlay<T: serde::de::DeserializeOwned>(base: Fields, keys: &[&str], crdt: &F
 #[allow(clippy::cognitive_complexity)] // One exhaustive field list, so a new `Sheet` field stops the build here.
 pub(crate) fn sheet_from(base: &Sheet, keys: &[&str], crdt: &Fields) -> Sheet {
     let default = sheet_object(&Sheet::new(base.name.clone()));
-    let Some(new) = overlay::<Sheet>(sheet_object(base), keys, crdt, &default) else { return base.clone() };
+    // Only `keys` are taken from what this reads, and the pictures' bytes are most of a sheet.
+    let light = Sheet { images: Vec::new(), cell_pictures: Default::default(), ..base.clone() };
+    let Some(new) = overlay::<Sheet>(sheet_object(&light), keys, crdt, &default) else { return base.clone() };
     let take = |k: &str| keys.contains(&k);
     macro_rules! pick {
         ($field:ident) => {

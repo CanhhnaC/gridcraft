@@ -14,6 +14,7 @@ mod fields;
 mod formula;
 mod media;
 mod presence;
+mod ranges;
 mod replica;
 pub mod schema;
 mod styles;

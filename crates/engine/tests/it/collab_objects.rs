@@ -1,4 +1,6 @@
+use gridcraft_core::RangeRef;
 use gridcraft_engine::UiRequest;
+use gridcraft_engine::collab::loro::LoroMap;
 use gridcraft_engine::collab::{CELLS_MOVED, NAME_REPLACED, OBJECT_REPLACED, RANGES_MAY_BE_OFF, SETTING_REPLACED, View};
 use gridcraft_engine::core::CellRef;
 use serde_json::{Value as Json, json};
@@ -383,7 +385,7 @@ fn styles_are_named_by_content_so_the_same_format_made_twice_is_one_style() {
 }
 
 #[test]
-fn a_rule_added_while_rows_go_in_says_its_ranges_may_be_off() {
+fn a_rule_added_while_rows_go_in_follows_them_and_says_nothing() {
     let mut p = room(2);
     quiet(&mut p);
     p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
@@ -391,8 +393,10 @@ fn a_rule_added_while_rows_go_in_says_its_ranges_may_be_off() {
     p[1].run("home.conditionalFormat", json!({"range": "A5:A6", "rule": rule})).unwrap();
     exchange(&mut p);
     same(&p);
+    let moved = RangeRef::parse("A6:A7").expect("a range");
     for q in &mut p {
-        assert!(told(q).contains(&RANGES_MAY_BE_OFF.to_string()));
+        assert_eq!(q.wb().sheets[0].cond_formats[0].ranges, vec![moved]);
+        assert!(!told(q).contains(&RANGES_MAY_BE_OFF.to_string()));
     }
 }
 
@@ -409,6 +413,291 @@ fn rows_inserted_after_a_rule_was_seen_say_nothing() {
     for q in &mut p {
         assert_eq!(told(q), Vec::<String>::new());
     }
+}
+
+#[test]
+fn a_sheet_setting_that_arrives_after_the_rows_tells_as_one_before_them_does() {
+    for setting_first in [true, false] {
+        let mut p = room(3);
+        shape(&mut p[0], "B5");
+        exchange(&mut p);
+        quiet(&mut p);
+        p[1].run("home.insertRows", json!({"rows": "1"})).unwrap();
+        p[2].run("sheet.tabColor", json!({"color": "#FF0000"})).unwrap();
+        let mut updates = [p[1].take().expect("the rows"), p[2].take().expect("the setting")];
+        if setting_first {
+            updates.reverse();
+        }
+        for u in &updates {
+            p[0].receive(u);
+        }
+        assert_eq!(told(&mut p[0]), vec![RANGES_MAY_BE_OFF.to_string()], "setting first: {setting_first}");
+    }
+}
+
+fn rule(range: &str, formula: &str) -> Json {
+    json!({"range": range, "rule": {"type": "expression", "formula": formula, "preset": "greenFill"}})
+}
+
+fn rules(p: &Peer) -> Vec<(String, String)> {
+    let s = p.wb().sheet(0).expect("a sheet");
+    let of = |r: &[RangeRef], f: Vec<&String>| (r.iter().map(RangeRef::a1).collect::<Vec<_>>().join(","), f[0].clone());
+    s.cond_formats.iter().map(|c| of(&c.ranges, c.rule.formulas())).chain(s.validations.iter().map(|v| of(&v.ranges, v.formulas()))).collect()
+}
+
+#[test]
+fn a_rule_whose_first_lines_go_at_once_starts_at_the_first_line_left() {
+    let mut p = room(2);
+    p[0].run("home.conditionalFormat", rule("A2:D10", "=$A2>5")).unwrap();
+    p[0].run("data.validation", json!({"range": "B2:B10", "type": "custom", "formula1": "=B2>0"})).unwrap();
+    exchange(&mut p);
+    quiet(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "2"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    let want = |a: &str, b: &str| vec![(a.to_string(), "$A2>5".to_string()), (b.to_string(), "B2>0".to_string())];
+    assert_eq!(rules(&p[0]), want("A2:D8", "B2:B8"));
+    for q in &mut p {
+        assert_eq!(told(q), Vec::<String>::new());
+    }
+    p[0].run("edit.undo", json!({})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(rules(&p[1]), want("A2:D9", "B2:B9"));
+}
+
+#[test]
+fn a_rule_added_while_its_first_line_goes_starts_at_the_first_line_left() {
+    for (range, formula, delete, want) in [
+        ("A2:D10", "=$A2>5", ("home.deleteRows", json!({"rows": "2"})), ("A2:D9", "$A2>5")),
+        ("B1:F1", "=B$1>0", ("home.deleteColumns", json!({"cols": "B"})), ("B1:E1", "B$1>0")),
+        ("A2:D10", "=SUM($A2:$D2)>$F$1", ("home.deleteRows", json!({"rows": "2"})), ("A2:D9", "SUM($A2:$D2)>$F$1")),
+    ] {
+        let mut p = room(2);
+        p[0].run("home.conditionalFormat", rule(range, formula)).unwrap();
+        p[1].run(delete.0, delete.1).unwrap();
+        exchange(&mut p);
+        same(&p);
+        assert_eq!(rules(&p[0]), vec![(want.0.to_string(), want.1.to_string())]);
+    }
+}
+
+#[test]
+fn a_rule_that_reads_another_line_says_so_when_it_starts_elsewhere() {
+    let mut p = room(2);
+    quiet(&mut p);
+    p[0].run("home.conditionalFormat", rule("A3:A9", "=$A3>$A2")).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(rules(&p[0]), vec![("A3:A8".to_string(), "$A3>$A2".to_string())]);
+    assert!(p.iter_mut().any(|q| told(q).contains(&RANGES_MAY_BE_OFF.to_string())));
+}
+
+#[test]
+fn merges_made_at_once_on_the_same_cells_keep_one_and_tell_the_other() {
+    let merges = |p: &Peer| p.wb().sheets[0].merges.iter().map(RangeRef::a1).collect::<Vec<_>>();
+    let mut p = room(2);
+    quiet(&mut p);
+    p[0].run("home.mergeCenter", json!({"range": "A1:B2"})).unwrap();
+    p[1].run("home.mergeCenter", json!({"range": "B2:C3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    let left = merges(&p[0]);
+    assert_eq!(left.len(), 1, "{left:?}");
+    let loser = usize::from(left[0] == "A1:B2");
+    assert_eq!(told(&mut p[loser]), vec![OBJECT_REPLACED.to_string()]);
+    assert_eq!(told(&mut p[1 - loser]), Vec::<String>::new());
+    p[0].run("home.unmergeCells", json!({"range": left[0]})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(merges(&p[1]), Vec::<String>::new(), "the hidden one doesn't come back");
+    assert_eq!(merges(&Peer::join(&p[0].snapshot())), Vec::<String>::new());
+
+    for q in &mut p {
+        q.run("home.mergeCenter", json!({"range": "E1:F2"})).unwrap();
+    }
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(merges(&p[0]), ["E1:F2"]);
+    for q in &mut p {
+        assert_eq!(told(q), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn a_merge_left_with_one_cell_does_not_grow_back_over_an_inserted_line() {
+    let merges = |p: &Peer| p.wb().sheets[0].merges.iter().map(RangeRef::a1).collect::<Vec<_>>();
+    let none = Vec::<String>::new();
+    let alike = |p: &[Peer], want: &[String]| {
+        same(p);
+        assert_eq!(merges(&p[0]), want);
+        assert_eq!(merges(&Peer::join(&p[0].snapshot())), want);
+    };
+    for (range, delete, insert, lines) in [
+        ("A2:A3", "home.deleteRows", "home.insertRows", json!({"rows": "3"})),
+        ("A2:B2", "home.deleteColumns", "home.insertColumns", json!({"cols": "B"})),
+    ] {
+        let mut p = room(2);
+        p[0].run("home.mergeCenter", json!({"range": range})).unwrap();
+        exchange(&mut p);
+        p[0].run(delete, lines.clone()).unwrap();
+        exchange(&mut p);
+        alike(&p, &none);
+        p[0].run(insert, lines.clone()).unwrap();
+        exchange(&mut p);
+        alike(&p, &none);
+        for want in [&none[..], &[range.to_string()]] {
+            p[0].run("edit.undo", json!({})).unwrap();
+            exchange(&mut p);
+            alike(&p, want);
+        }
+        // The other person inserts the line.
+        p[0].run(delete, lines.clone()).unwrap();
+        exchange(&mut p);
+        p[1].run(insert, lines).unwrap();
+        exchange(&mut p);
+        alike(&p, &none);
+    }
+
+    // Two people leave it with one cell between them, so neither saw it go.
+    let mut p = room(2);
+    p[0].run("home.mergeCenter", json!({"range": "A2:A4"})).unwrap();
+    exchange(&mut p);
+    p[0].run("home.deleteRows", json!({"rows": "3"})).unwrap();
+    p[1].run("home.deleteRows", json!({"rows": "4"})).unwrap();
+    exchange(&mut p);
+    alike(&p, &none);
+    p[0].run("home.insertRows", json!({"rows": "3"})).unwrap();
+    exchange(&mut p);
+    alike(&p, &none);
+}
+
+#[test]
+fn a_text_that_starts_with_the_mark_reads_back_as_typed() {
+    let mut p = room(2);
+    let text = "\u{1}f1|!c0,0,0|\u{1}";
+    p[0].run("data.validation", json!({"range": "A1:A3", "type": "list", "formula1": text})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert_eq!(p[1].wb().sheets[0].validations[0].f1, p[0].wb().sheets[0].validations[0].f1);
+    assert!(p[1].wb().sheets[0].validations[0].f1.contains('\u{1}'));
+}
+
+/// The first sheet's objects, and the key and block of a table among them.
+fn table_block(p: &Peer) -> (LoroMap, String, Json) {
+    let doc = p.link.doc().clone();
+    let sheet = doc.get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).expect("a sheet");
+    let map = doc.get_map(format!("objects:{}", *sheet));
+    let mut found = None;
+    map.for_each(|k, v| {
+        if k.starts_with("tables/") {
+            found = v.into_value().ok().and_then(|v| v.into_string().ok()).map(|v| (k.to_string(), v.to_string()));
+        }
+    });
+    let (key, raw) = found.expect("a table");
+    (map, key, serde_json::from_str(&raw[raw.find('{').expect("json")..]).unwrap())
+}
+
+#[test]
+fn a_table_block_that_runs_past_the_sheet_is_not_filled_in() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let doc = p[1].link.doc().clone();
+    let (map, key, mut block) = table_block(&p[1]);
+    for (end, keys) in [(4_000_000_000u32, json!([])), (4_000_000_000, json!(["0"])), (100_000, json!([]))] {
+        block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": end}});
+        block["v"]["columns"] = Json::from(vec![json!({"name": "h", "totals": "None"}); keys.as_array().map_or(0, Vec::len)]);
+        block["v"]["col_keys"] = keys;
+        map.insert(&key, block.to_string()).unwrap();
+        doc.commit();
+        let update = p[1].link.take_local().expect("an update");
+        let at = p[0].doc;
+        let _ = p[0].s.collab_import(at, &update);
+        let columns = p[0].wb().sheets[0].tables.first().map_or(0, |t| t.columns.len());
+        assert!(columns <= 2, "{columns}");
+    }
+}
+
+#[test]
+fn an_entry_that_does_not_read_leaves_the_others_of_its_kind() {
+    let mut p = room(2);
+    p[0].run("home.conditionalFormat", rule("A1:A3", "=A1>4")).unwrap();
+    p[0].run("formulas.defineName", json!({"name": "N", "refersTo": "=Sheet1!$A$1", "scope": "Workbook"})).unwrap();
+    p[0].run("insert.table", json!({"range": "C1:D3", "header": true})).unwrap();
+    exchange(&mut p);
+    let doc = p[1].link.doc().clone();
+    let (map, ..) = table_block(&p[1]);
+    let part = json!({"v": {}, "z": 1.0}).to_string();
+    for field in ["cond_formats", "merges", "images", "tables"] {
+        map.insert(&format!("{field}/zz.1"), part.as_str()).unwrap();
+    }
+    doc.get_map("names").insert("zz", part.as_str()).unwrap();
+    doc.commit();
+    let update = p[1].link.take_local().expect("an update");
+    p[0].receive(&update);
+    for q in [&p[0], &Peer::join(&p[0].snapshot())] {
+        let s = &q.wb().sheets[0];
+        assert_eq!((s.cond_formats.len(), s.tables.len(), q.wb().names.len()), (1, 1, 1));
+    }
+    p[0].run("home.conditionalFormat", rule("B1:B3", "=B1>4")).unwrap();
+    assert_eq!(Peer::join(&p[0].snapshot()).wb().sheets[0].cond_formats.len(), 2);
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "integration test never compiled for wasm")]
+fn a_line_edit_under_thousands_of_ranges_kept_as_positions_does_not_stall() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let (map, _, mut block) = table_block(&p[1]);
+    block["v"]["columns"] = json!([{"name": "h", "totals": "None"}]);
+    block["v"]["col_keys"] = json!(["x"]);
+    for i in 0..2000usize {
+        block["v"]["id"] = json!(i + 10);
+        block["v"]["name"] = json!(format!("T{i}"));
+        block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": 31}});
+        map.insert(&format!("tables/z.{i}"), block.to_string()).unwrap();
+    }
+    p[1].link.doc().commit();
+    let update = p[1].link.take_local().expect("an update");
+    p[0].s.collab_verify = false;
+    p[0].receive(&update);
+    assert_eq!(p[0].wb().sheets[0].tables.len(), 2001);
+    let started = std::time::Instant::now();
+    p[0].run("home.insertColumns", json!({"cols": "A"})).unwrap();
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_table_block_gets_columns_in_step_with_what_it_holds() {
+    let mut p = room(2);
+    p[0].run("cell.set", json!({"cell": "A1", "input": "h"})).unwrap();
+    p[0].run("insert.table", json!({"range": "A1:B3", "header": true})).unwrap();
+    exchange(&mut p);
+    let (map, _, mut block) = table_block(&p[1]);
+    block["v"]["columns"] = json!([{"name": "h", "totals": "None"}]);
+    block["v"]["col_keys"] = json!(["x"]);
+    for i in 0..60usize {
+        let end = [20, 99, 1_000, 16_383][i % 4];
+        block["v"]["id"] = json!(i + 10);
+        block["v"]["range"] = json!({"start": {"row": 0, "col": 0}, "end": {"row": 2, "col": end}});
+        map.insert(&format!("tables/z.{i}"), block.to_string()).unwrap();
+    }
+    p[1].link.doc().commit();
+    let update = p[1].link.take_local().expect("an update");
+    p[0].receive(&update);
+    let filled = |q: &Peer| q.wb().sheets[0].tables.iter().map(|t| t.columns.len()).sum::<usize>();
+    let few = 2 + 15 * 21 + 45;
+    assert_eq!(filled(&p[0]), few);
+    p[0].run("home.insertRows", json!({"rows": "9"})).unwrap();
+    assert_eq!(filled(&p[0]), few);
+    let late = Peer::join(&p[0].snapshot());
+    assert_eq!(View::of(p[0].wb()).difference(&View::of(late.wb())), None);
 }
 
 #[test]
@@ -460,6 +749,45 @@ fn a_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
     same(&p);
     let at = p[0].wb().sheet(0).and_then(|s| s.images.first()).map(|i| (i.anchor.cell.row, i.anchor.cell.col));
     assert_eq!(at, Some((7, 5)));
+}
+
+#[test]
+fn copies_of_a_picture_hold_its_bytes_once_however_the_sheet_is_read() {
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G'].into_iter().chain((0..4000u32).map(|i| (i * 7) as u8)).collect();
+    let mut p = room(2);
+    p[0].run("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&png), "at": "B2"})).unwrap();
+    let (hash, _) = p[0].link.take_media().remove(0);
+    exchange(&mut p);
+    let sheet =
+        p[1].link.doc().get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).unwrap().to_string();
+    let map = p[1].link.doc().get_map(&*format!("objects:{sheet}"));
+    let mut text = String::new();
+    map.for_each(|_, v| text = v.into_value().unwrap().into_string().unwrap().to_string());
+    let mut block: Json = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+    for i in 0..5 {
+        block["v"]["id"] = json!(i + 100);
+        map.insert(&format!("images/z.{i}"), block.to_string()).unwrap();
+    }
+    p[1].link.doc().commit();
+    exchange(&mut p);
+    let shared = |q: &Peer| {
+        let images = &q.wb().sheets[0].images;
+        assert_eq!(images.len(), 6);
+        assert!(images.iter().skip(1).all(|i| *i.data == png && std::sync::Arc::ptr_eq(&i.data, &images[1].data)));
+    };
+    shared(&p[0]);
+    p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
+    assert!(p[1].link.put_media(&hash, png.clone()));
+    let rows = p[0].take().unwrap();
+    p[1].receive(&rows);
+    shared(&p[0]);
+    shared(&p[1]);
+    p[1].run("home.insertSheet", json!({})).unwrap();
+    exchange(&mut p);
+    shared(&p[0]);
+    shared(&p[1]);
+    assert!(p[0].link.take_media().is_empty() && p[1].link.take_media().is_empty(), "the store has the picture");
+    same(&p);
 }
 
 #[test]

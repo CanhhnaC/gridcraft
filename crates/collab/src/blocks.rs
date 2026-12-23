@@ -9,8 +9,8 @@
 //!   cell, so it follows its row and column wherever they go and goes with them;
 //! - *names*: the defined names, each under its scope's sheet id and its name in lower case.
 //!
-//! The ranges inside a list entry are positions until they are encoded by id; a list entry written
-//! by someone who hadn't seen a row inserted can point at the old place.
+//! The ranges and cell references inside a list entry are kept by line id ([`crate::ranges`]), so an
+//! entry written by someone who hadn't seen a row inserted still names the cells it was drawn on.
 //!
 //! A picture's block holds the hash of its bytes, which travel apart ([`crate::media`]): a picture
 //! moved writes its place, not its bytes.
@@ -22,7 +22,7 @@
 //! | two objects added with the same id, or two tables with the same name | both kept; the later in sheet and list order gets a free id or `<name>_2`, the same on every replica, and the next flush writes it back |
 //! | two entries of one list changed | both changes kept |
 //! | the same entry, setting or name changed | the change Loro orders last kept; its other writer is told |
-//! | an entry changed while lines move on its sheet | kept as written, its ranges by position; every replica that sees both is told to check them |
+//! | an entry changed while lines move on its sheet | its ranges follow their lines; if a position on the sheet can't be named by id, every replica that sees both is told to check them |
 //! | a comment or link on a line another inserts above or deletes | it follows its line, or goes with it |
 //! | cells sorted or moved where another types | the typed cells may land elsewhere; the typist is told |
 //!
@@ -36,9 +36,10 @@ use gridcraft_model::{Sheet, Workbook};
 use loro::{LoroDoc, LoroError, LoroMap, LoroValue, ValueOrContainer};
 use serde_json::{Map, Value as Json};
 
-use crate::fields::{Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
-use crate::formula::SheetLines;
+use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
+use crate::formula::{Book, SheetLines};
 use crate::media::Media;
+use crate::ranges::{self, Dir, Walk};
 use crate::replica::lock;
 use crate::schema;
 use crate::undo::{Journal, raw_string, untag};
@@ -47,9 +48,22 @@ use crate::undo::{Journal, raw_string, untag};
 pub(crate) struct Entry {
     pub key: String,
     pub z: f64,
+    /// The entry with its ranges by line id, as the document keeps them.
+    pub enc: Json,
 }
 
 pub(crate) type ListKeys = HashMap<&'static str, Vec<Entry>>;
+
+/// The key in [`ListKeys`] of the merged areas the document holds but nobody sees, each because it
+/// overlaps one before it: two people merged there at once. The next change of the sheet's merged
+/// areas removes them.
+pub(crate) const SHADOWED: &str = "shadowed merges";
+
+/// The key in [`ListKeys`] of the merged areas that deleted lines left with one cell. The document
+/// keeps them so that they return with their lines. A line inserted beside that cell can land
+/// inside such an area and give it two cells again; whoever inserts it takes the area out
+/// ([`grown_back`]).
+pub(crate) const COLLAPSED: &str = "collapsed merges";
 
 pub(crate) struct Blocks<'a> {
     pub root: String,
@@ -57,6 +71,7 @@ pub(crate) struct Blocks<'a> {
     media: &'a Mutex<Media>,
     pub written: &'a mut Vec<(String, String)>,
     journal: Option<&'a mut Journal>,
+    codec: Option<(Option<&'a SheetLines<'a>>, &'a Book<'a>)>,
 }
 
 impl<'a> Blocks<'a> {
@@ -67,7 +82,30 @@ impl<'a> Blocks<'a> {
         written: &'a mut Vec<(String, String)>,
         journal: Option<&'a mut Journal>,
     ) -> Blocks<'a> {
-        Blocks { map: doc.get_map(&*root), root, media, written, journal }
+        Blocks { map: doc.get_map(&*root), root, media, written, journal, codec: None }
+    }
+
+    /// Writes the ranges in a sheet's whole fields and in defined names by the ids of `book`'s lines
+    /// ([`crate::ranges`]); `host` is the sheet whose lines unqualified references are on. An object
+    /// list is encoded before it is compared with the synced copy, by [`ranges::list`].
+    pub fn coded(mut self, host: Option<&'a SheetLines<'a>>, book: &'a Book<'a>) -> Blocks<'a> {
+        self.codec = Some((host, book));
+        self
+    }
+
+    fn encoded(&self, field: &str, v: &Json) -> Json {
+        let Some((host, book)) = self.codec.filter(|_| field == NAMES_FIELD) else { return v.clone() };
+        let mut v = v.clone();
+        Walk::new(Dir::Encode, host, book).name(&mut v);
+        v
+    }
+
+    /// A sheet field kept whole, as the document holds it.
+    pub fn whole(&self, field: &str, v: &Json) -> Json {
+        let Some((host, book)) = self.codec.filter(|_| ranges::WHOLE.contains(&field)) else { return v.clone() };
+        let mut v = v.clone();
+        Walk::new(Dir::Encode, host, book).whole(field, &mut v);
+        v
     }
 
     pub fn put(&mut self, key: &str, text: Option<String>) -> Result<(), LoroError> {
@@ -91,7 +129,7 @@ impl<'a> Blocks<'a> {
     }
 
     fn block(&self, field: &str, z: f64, v: &Json) -> String {
-        Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.doc_form(field, v))])).to_string()
+        Json::Object(Map::from_iter([("z".to_string(), Json::from(z)), ("v".to_string(), self.doc_form(field, &self.encoded(field, v)))])).to_string()
     }
 
     fn doc_form(&self, field: &str, v: &Json) -> Json {
@@ -114,28 +152,99 @@ fn read_block(text: &str) -> Option<(f64, Json)> {
     Some((z, block.remove("v")?))
 }
 
-fn sorted(mut found: Vec<(f64, String, Json)>) -> (Vec<Json>, Vec<Entry>) {
+fn sorted(mut found: Vec<(f64, String, Json, Json)>) -> (Vec<Json>, Vec<Entry>) {
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    found.into_iter().map(|(z, key, v)| (v, Entry { key, z })).unzip()
+    found.into_iter().map(|(z, key, v, enc)| (v, Entry { key, z, enc })).unzip()
 }
 
-pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, id: &str) -> (Fields, ListKeys) {
-    let mut found: HashMap<&'static str, Vec<(f64, String, Json)>> = HashMap::new();
+pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>, book: &Book<'_>) -> (Fields, ListKeys, usize) {
+    let mut found: HashMap<&'static str, Vec<(f64, String, Json, Json)>> = HashMap::new();
+    let mut collapsed: Vec<Entry> = Vec::new();
     let mut media = lock(media);
+    let id = host.id;
+    let mut walk = Walk::new(Dir::Decode, Some(host), book);
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        if let Some((z, v)) = read_block(untag(&text)) {
-            found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v)));
+        let Some((z, v)) = read_block(untag(&text)) else { return };
+        let enc = media.readable((id, field), v);
+        let mut v = enc.clone();
+        if walk.entry(field, &mut v) {
+            if fields::reads(field, &v) {
+                found.entry(field).or_default().push((z, k.to_string(), v, enc));
+            }
+        } else if field == "merges" && ranges::range_pos(&v).is_some() {
+            collapsed.push(Entry { key: k.to_string(), z, enc });
         }
     });
+    let kept = walk.kept;
     let mut fields = Fields::new();
     let mut keys = ListKeys::new();
     for (field, entries) in found {
-        let (values, entries) = sorted(entries);
+        let (mut values, mut entries) = sorted(entries);
+        if field == "merges" {
+            keys.insert(SHADOWED, drop_overlaps(&mut values, &mut entries));
+        }
         fields.insert(field.to_string(), Json::Array(values));
         keys.insert(field, entries);
     }
-    (fields, keys)
+    if !collapsed.is_empty() {
+        keys.insert(COLLAPSED, collapsed);
+    }
+    (fields, keys, kept)
+}
+
+/// Splits the [`COLLAPSED`] areas into those that have more than one cell on the lines of `host`
+/// and those that still have not.
+pub(crate) fn grown_back(collapsed: Vec<Entry>, host: &SheetLines<'_>, book: &Book<'_>) -> (Vec<Entry>, Vec<Entry>) {
+    collapsed.into_iter().partition(|e| Walk::new(Dir::Decode, Some(host), book).entry("merges", &mut e.enc.clone()))
+}
+
+type Area = ((u32, u32), (u32, u32));
+
+fn overlap(a: &Area, b: &Area) -> bool {
+    let (((r0, c0), (r1, c1)), ((s0, d0), (s1, d1))) = (a, b);
+    r0 <= s1 && s0 <= r1 && c0 <= d1 && d0 <= c1
+}
+
+fn any_overlap(areas: &[Area]) -> bool {
+    let mut by_row: Vec<&Area> = areas.iter().collect();
+    by_row.sort_unstable();
+    let mut open: Vec<&Area> = Vec::new();
+    by_row.into_iter().any(|a| {
+        open.retain(|b| b.1.0 >= a.0.0);
+        let hit = open.iter().any(|b| overlap(a, b));
+        open.push(a);
+        hit
+    })
+}
+
+/// Takes out the merged areas that overlap one before them, and returns those that differ from it
+/// with their own key and those that repeat it with an empty `enc`.
+fn drop_overlaps(values: &mut Vec<Json>, entries: &mut Vec<Entry>) -> Vec<Entry> {
+    let areas: Vec<Option<Area>> = values.iter().map(ranges::range_pos).collect();
+    if !any_overlap(&areas.iter().flatten().copied().collect::<Vec<_>>()) {
+        return Vec::new();
+    }
+    let mut shown: Vec<Area> = Vec::new();
+    let mut shadowed = Vec::new();
+    let (mut kept_values, mut kept) = (Vec::new(), Vec::new());
+    for ((v, mut e), area) in values.drain(..).zip(entries.drain(..)).zip(areas) {
+        match area.and_then(|a| shown.iter().find(|b| overlap(&a, b)).map(|b| *b == a)) {
+            Some(same) => {
+                if same {
+                    e.enc = Json::Null;
+                }
+                shadowed.push(e);
+            }
+            None => {
+                shown.extend(area);
+                kept_values.push(v);
+                kept.push(e);
+            }
+        }
+    }
+    (*values, *entries) = (kept_values, kept);
+    shadowed
 }
 
 pub(crate) fn restate(w: &mut Blocks<'_>, field: &str, key: &str, (z, v): (f64, &Json), was: &str) -> Result<(), LoroError> {
@@ -179,7 +288,7 @@ pub(crate) fn write_list(
             let block = w.block(field, z, v);
             w.put(&format!("{field}/{key}"), Some(block))?;
         }
-        out.push(Entry { key, z });
+        out.push(Entry { key, z, enc: v.clone() });
     }
     let kept: HashSet<usize> = assigned.iter().flatten().copied().collect();
     for (i, e) in keys.iter().enumerate() {
@@ -188,6 +297,15 @@ pub(crate) fn write_list(
         }
     }
     Ok(out)
+}
+
+/// An entry without its `priority`, which changes for every entry when one is put in front.
+fn bare(v: &Json) -> Json {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("priority");
+    }
+    v
 }
 
 fn id_of(v: &Json) -> Option<String> {
@@ -211,7 +329,8 @@ fn matched(old: &[Json], new: &[Json]) -> Vec<Option<usize>> {
     }
     let a: Vec<usize> = (0..old.len()).filter(|i| !used[*i] && id_of(&old[*i]).is_none()).collect();
     let b: Vec<usize> = (0..new.len()).filter(|j| assigned[*j].is_none() && id_of(&new[*j]).is_none()).collect();
-    let mut anchors = common(&a.iter().map(|i| &old[*i]).collect::<Vec<_>>(), &b.iter().map(|j| &new[*j]).collect::<Vec<_>>());
+    let (bare_old, bare_new): (Vec<Json>, Vec<Json>) = (old.iter().map(bare).collect(), new.iter().map(bare).collect());
+    let mut anchors = common(&a.iter().map(|i| &bare_old[*i]).collect::<Vec<_>>(), &b.iter().map(|j| &bare_new[*j]).collect::<Vec<_>>());
     anchors.push((a.len(), b.len()));
     let mut prev = (0, 0);
     for (x, y) in anchors {
@@ -273,26 +392,28 @@ fn order(kept: &[Option<f64>]) -> Vec<f64> {
     z
 }
 
+/// Which places are in the longest run that grows, the earliest such run when several are as long.
+/// `ends[l]` holds the places a run of `l + 1` can end at: their values never grow along it, so
+/// both searches can halve it.
 fn increasing(places: &[Option<f64>]) -> Vec<bool> {
-    let n = places.len();
-    let mut best: Vec<(usize, Option<usize>)> = vec![(0, None); n];
-    for j in 0..n {
-        let Some(v) = places[j] else { continue };
-        best[j] = (1, None);
-        for i in 0..j {
-            if let Some(u) = places[i]
-                && u < v
-                && best[i].0 + 1 > best[j].0
-            {
-                best[j] = (best[i].0 + 1, Some(i));
-            }
+    let mut ends: Vec<Vec<(f64, usize)>> = Vec::new();
+    let mut before: Vec<Option<usize>> = vec![None; places.len()];
+    for (j, v) in places.iter().enumerate() {
+        let Some(v) = v.filter(|v| !v.is_nan()) else { continue };
+        let l = ends.partition_point(|run| run.last().is_some_and(|(u, _)| *u < v));
+        if let Some(shorter) = l.checked_sub(1).map(|l| &ends[l]) {
+            before[j] = shorter.get(shorter.partition_point(|(u, _)| *u >= v)).map(|(_, i)| *i);
         }
+        if l == ends.len() {
+            ends.push(Vec::new());
+        }
+        ends[l].push((v, j));
     }
-    let mut stays = vec![false; n];
-    let mut at = (0..n).filter(|j| places[*j].is_some()).max_by_key(|j| (best[*j].0, std::cmp::Reverse(*j)));
+    let mut stays = vec![false; places.len()];
+    let mut at = ends.last().and_then(|run| run.first()).map(|(_, j)| *j);
     while let Some(j) = at {
         stays[j] = true;
-        at = best[j].1;
+        at = before[j];
     }
     stays
 }
@@ -359,7 +480,10 @@ pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLi
         let (Some(r), Some(c), Ok(v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(untag(&text))) else {
             return;
         };
-        found.entry(field).or_default().push((CellRef::new(r, c), media.resolved((lines.id, field), v)));
+        let v = media.readable((lines.id, field), v);
+        if fields::reads(field, &v) {
+            found.entry(field).or_default().push((CellRef::new(r, c), v));
+        }
     });
     found.into_iter().filter_map(|(field, entries)| Some((field.to_string(), attached_json(field, entries)?))).collect()
 }
@@ -405,11 +529,16 @@ pub(crate) fn write_names(
     };
     let mut out = Vec::with_capacity(named.len());
     for (((key, v, model), z), a) in named.into_iter().zip(places).zip(&assigned) {
-        if a.is_none_or(|i| unscoped(&old[i]) != unscoped(model) || keys[i].z.total_cmp(&z).is_ne()) {
+        let same = |i: usize| unscoped(&old[i]) == unscoped(model);
+        if a.is_none_or(|i| !same(i) || keys[i].z.total_cmp(&z).is_ne()) {
             let block = w.block(NAMES_FIELD, z, &v);
             w.put(&key, Some(block))?;
         }
-        out.push(Entry { key, z });
+        let enc = match a {
+            Some(i) if same(*i) => keys[*i].enc.clone(),
+            _ => w.encoded(NAMES_FIELD, &v),
+        };
+        out.push(Entry { key, z, enc });
     }
     let live: HashSet<&str> = out.iter().map(|e| e.key.as_str()).collect();
     for e in keys {
@@ -420,11 +549,37 @@ pub(crate) fn write_names(
     Ok(out)
 }
 
-pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, Vec<Entry>) {
-    let mut found: Vec<(f64, String, Json)> = Vec::new();
+/// The names `keys` stand for, as the document's text reads under the lines `book` has now.
+pub(crate) fn names_now(keys: &[Entry], book: &Book<'_>) -> Json {
+    let read = |e: &Entry| {
+        let mut v = e.enc.clone();
+        Walk::new(Dir::Decode, None, book).name(&mut v);
+        v
+    };
+    Json::Array(keys.iter().map(read).collect())
+}
+
+/// Whether an entry holds a reference that names a line of one of `sheets`, by sheet id.
+pub(crate) fn reads_sheet(keys: &ListKeys, sheets: &[&str]) -> bool {
+    fn hit(v: &Json, marks: &[String]) -> bool {
+        match v {
+            Json::String(s) => marks.iter().any(|m| s.contains(m)),
+            Json::Array(a) => a.iter().any(|v| hit(v, marks)),
+            Json::Object(o) => o.values().any(|v| hit(v, marks)),
+            _ => false,
+        }
+    }
+    let marks: Vec<String> = sheets.iter().map(|id| format!("|{id}!")).collect();
+    keys.values().flatten().any(|e| hit(&e.enc, &marks))
+}
+
+pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String], book: &Book<'_>) -> (Option<Json>, Vec<Entry>) {
+    let mut found: Vec<(f64, String, Json, Json)> = Vec::new();
     doc.get_map(schema::NAMES).for_each(|key, value| {
         let ValueOrContainer::Value(LoroValue::String(text)) = value else { return };
         let Some((z, mut v)) = read_block(untag(&text)) else { return };
+        let enc = v.clone();
+        Walk::new(Dir::Decode, None, book).name(&mut v);
         if let Some(slot) = v.get_mut("scope") {
             match slot.as_str().map(|id| sheet_ids.iter().position(|s| s == id)) {
                 Some(Some(i)) => *slot = Json::from(i),
@@ -432,7 +587,9 @@ pub(crate) fn read_names(doc: &LoroDoc, sheet_ids: &[String]) -> (Option<Json>, 
                 None => *slot = Json::Null,
             }
         }
-        found.push((z, key.to_string(), v));
+        if fields::reads(NAMES_FIELD, &v) {
+            found.push((z, key.to_string(), v, enc));
+        }
     });
     let (values, entries) = sorted(found);
     ((!values.is_empty()).then_some(Json::Array(values)), entries)
@@ -527,6 +684,38 @@ mod tests {
     fn a_long_list_whose_every_range_moved_keeps_its_keys_by_place() {
         let list = |shift: usize| -> Vec<Json> { (0..20_000).map(|n| Json::from(format!("A{}", 2 * n + shift))).collect() };
         assert_eq!(matched(&list(0), &list(1)), (0..20_000).map(Some).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn the_run_that_stays_is_the_one_a_pairwise_search_finds() {
+        fn pairwise(places: &[Option<f64>]) -> Vec<bool> {
+            let mut best: Vec<(usize, Option<usize>)> = vec![(0, None); places.len()];
+            for j in 0..places.len() {
+                let Some(v) = places[j] else { continue };
+                best[j] = (1, None);
+                for i in 0..j {
+                    if places[i].is_some_and(|u| u < v) && best[i].0 + 1 > best[j].0 {
+                        best[j] = (best[i].0 + 1, Some(i));
+                    }
+                }
+            }
+            let mut stays = vec![false; places.len()];
+            let mut at = (0..places.len()).filter(|j| places[*j].is_some()).max_by_key(|j| (best[*j].0, std::cmp::Reverse(*j)));
+            while let Some(j) = at {
+                stays[j] = true;
+                at = best[j].1;
+            }
+            stays
+        }
+        let mut state = 1u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        for _ in 0..5_000 {
+            let places: Vec<_> = (0..below(12)).map(|_| Some(below(9)).filter(|v| *v > 0).map(|v| v as f64)).collect();
+            assert_eq!(increasing(&places), pairwise(&places), "{places:?}");
+        }
     }
 
     #[test]

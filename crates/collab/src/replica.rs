@@ -22,6 +22,7 @@ use crate::conflict::{Notice, Pending, Tracker};
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS, SHEET_REST, WORKBOOK_REST};
 use crate::formula::{self, Book, SheetLines};
 use crate::media::Media;
+use crate::ranges::{self, Dir, Walk};
 use crate::schema::{self, LEFT_OUT_KEY, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
 use crate::undo::{self, Journal, ListOp, Step, Write};
@@ -419,6 +420,8 @@ pub struct Replica {
     lines: HashMap<String, Lines>,
     fragile: Fragile,
     keys: HashMap<String, ListKeys>,
+    /// Places in each sheet's objects the document keeps as positions or sizes ([`ranges`]).
+    kept: HashMap<String, usize>,
     name_keys: Vec<Entry>,
     next_entry: u64,
     restate: Vec<Restate>,
@@ -460,6 +463,7 @@ impl Replica {
             lines: HashMap::new(),
             fragile: Fragile::new(),
             keys: HashMap::new(),
+            kept: HashMap::new(),
             name_keys: Vec::new(),
             next_entry: 0,
             restate: Vec::new(),
@@ -676,10 +680,15 @@ impl Replica {
             let Some((at, entry)) = self.keys.get(&r.sheet).and_then(|k| k.get(r.field)?.iter().enumerate().find(|(_, e)| e.key == r.key)) else {
                 continue;
             };
-            let json = fields::sheet_json(&synced.sheets[si]);
+            let json = sheet_json(&self.link.media, &synced.sheets[si], true);
             let Some(v) = json.get(r.field).and_then(|l| l.get(at)) else { continue };
+            let sheets = sheet_names(&self.ids, &synced);
+            let lines = &self.lines;
+            let book = book(&sheets, |id| lines.get(id));
+            let host = book.sheets.iter().find(|s| s.id == r.sheet.as_str());
+            let v = host.map_or_else(|| v.clone(), |h| ranges::list(r.field, &Json::Array(vec![v.clone()]), h, &book).0[0].clone());
             let mut w = Blocks::new(&doc, &self.link.media, schema::objects_root(&r.sheet), &mut written, None);
-            loro(blocks::restate(&mut w, r.field, &r.key, (entry.z, v), &r.was))?;
+            loro(blocks::restate(&mut w, r.field, &r.key, (entry.z, &v), &r.was))?;
         }
         if !written.is_empty() {
             doc.set_next_commit_origin(REPAIR_ORIGIN);
@@ -747,7 +756,14 @@ impl Replica {
             applied
         } else {
             let mut applied = self.apply_changes(&mut wb, &inbox, structural);
-            applied.notices = self.tracker.notices(&self.link.doc, &inbox.changed);
+            applied.notices = self.tracker.notices(&self.link.doc, &inbox.changed, |sheet| self.kept.get(sheet).is_some_and(|n| *n > 0));
+            for (id, keys) in &self.keys {
+                let differing = keys.get(blocks::SHADOWED).into_iter().flatten().filter(|e| !e.enc.is_null());
+                let merges: Vec<String> = differing.map(|e| format!("merges/{}", e.key)).collect();
+                if self.tracker.hidden(&schema::objects_root(id), merges.iter().map(String::as_str)) {
+                    applied.notices.insert(Notice::ObjectReplaced);
+                }
+            }
             applied
         };
         finish(&mut wb, &applied);
@@ -818,11 +834,11 @@ impl Replica {
         let mut wb = Workbook { sheets: Vec::new(), styles: StyleTable::with_default(read_normal(doc)), ..Workbook::new() };
         let names = room_names(doc);
         let ids: Vec<String> = names.iter().map(|(id, _)| id.clone()).collect();
-        wb = fields::workbook_from(&wb, WORKBOOK_REST, &workbook_fields(doc, &ids).0);
         let lines: HashMap<String, Lines> = names.iter().map(|(id, _)| (id.clone(), Lines::read(doc, id))).collect();
         let book = book(&names, |id| lines.get(id));
+        wb = fields::workbook_from(&wb, WORKBOOK_REST, &workbook_fields(doc, &ids, &book).0);
         for host in &book.sheets {
-            let (sheet, _, _) = read_sheet((doc, &self.link.media), host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
+            let (sheet, _, _, _) = read_sheet((doc, &self.link.media), host, &book, &Sheet::new(host.name), &mut wb.styles, &mut styles);
             wb.sheets.push(Arc::new(sheet));
         }
         if wb.sheets.is_empty() {
@@ -850,22 +866,23 @@ impl Replica {
         let fresh = Workbook { sheets: Vec::new(), styles: StyleTable::with_default(read_normal(&doc)), ..wb.clone() };
         let names = room_names(&doc);
         let ids: Vec<String> = names.iter().map(|(id, _)| id.clone()).collect();
-        let (crdt, name_keys) = workbook_fields(&doc, &ids);
-        *wb = fields::workbook_from(&fresh, WORKBOOK_REST, &crdt);
-        self.name_keys = name_keys;
         for (id, _) in &names {
             self.lines.insert(id.clone(), Lines::read(&doc, id));
         }
         self.fragile.clear();
         self.keys.clear();
         let book = book(&names, |id| self.lines.get(id));
+        let (crdt, name_keys) = workbook_fields(&doc, &ids, &book);
+        *wb = fields::workbook_from(&fresh, WORKBOOK_REST, &crdt);
+        self.name_keys = name_keys;
         for host in &book.sheets {
             let base = match local.get(host.id) {
                 Some(s) => Sheet { name: host.name.to_string(), cells: Default::default(), ..(**s).clone() },
                 None => Sheet::new(host.name),
             };
-            let (sheet, fragile, keys) = read_sheet((&doc, &self.link.media), host, &book, &base, &mut wb.styles, &mut self.styles);
+            let (sheet, fragile, keys, kept) = read_sheet((&doc, &self.link.media), host, &book, &base, &mut wb.styles, &mut self.styles);
             self.fragile.insert(host.id.to_string(), fragile);
+            self.kept.insert(host.id.to_string(), kept);
             self.keys.insert(host.id.to_string(), keys);
             self.ids.insert(sheet.uid.get(), host.id.to_string());
             wb.sheets.push(Arc::new(sheet));
@@ -897,15 +914,31 @@ impl Replica {
         if inbox.sheets || renamed || !moved.is_empty() {
             applied.redecoded = self.redecode(&doc, &before, wb, &moved);
         }
+        if (inbox.sheets || renamed) && moved.is_empty() {
+            let names = sheet_names(&self.ids, wb);
+            let book_now = book(&names, |id| self.lines.get(id));
+            applied.macros |=
+                fields_from_doc((&doc, &self.link.media), wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys, &mut self.kept));
+            applied.structure = true;
+        }
         let read_whole: HashSet<&String> = loaded.iter().chain(moved.keys()).collect();
+        for ((id, rows), keys) in &inbox.formats {
+            if !read_whole.contains(id) {
+                applied.structure |= self.apply_formats(&doc, wb, id, *rows, keys);
+            }
+        }
+        let names = sheet_names(&self.ids, wb);
+        let book = book(&names, |id| self.lines.get(id));
         for (id, keys) in &inbox.sheet_keys {
             let rest: Vec<&str> = SHEET_REST.iter().copied().filter(|k| keys.contains(*k) && fields::kept_whole(k)).collect();
             if rest.is_empty() || read_whole.contains(id) {
                 continue;
             }
             let Some(si) = self.index_of(wb, id) else { continue };
-            let crdt = read_fields(&doc.get_map(&*schema::sheet_root(id)));
-            wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &rest, &crdt));
+            let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
+            let (crdt, _, kept) = sheet_fields(&doc, &self.link.media, (host, &book));
+            self.kept.insert(id.clone(), kept);
+            wb.sheets[si] = Arc::new(sheet_from(&self.link.media, &wb.sheets[si], &rest, &crdt));
             applied.structure = true;
         }
         let keys: Vec<&str> = WORKBOOK_REST.iter().copied().filter(|k| inbox.workbook.contains(*k) && *k != NAMES_FIELD).collect();
@@ -915,18 +948,11 @@ impl Replica {
             applied.macros = keys.contains(&"macros");
         }
         if inbox.names || inbox.sheets || renamed {
-            let (crdt, name_keys) = workbook_fields(&doc, &model_ids(&self.ids, wb));
+            let (crdt, name_keys) = workbook_fields(&doc, &model_ids(&self.ids, wb), &book);
             *wb = fields::workbook_from(wb, &[NAMES_FIELD], &crdt);
             self.name_keys = name_keys;
             applied.structure = true;
         }
-        for ((id, rows), keys) in &inbox.formats {
-            if !read_whole.contains(id) {
-                applied.structure |= self.apply_formats(&doc, wb, id, *rows, keys);
-            }
-        }
-        let names = sheet_names(&self.ids, wb);
-        let book = book(&names, |id| self.lines.get(id));
         let mut entries = inbox.entries.clone();
         for r in &self.restate {
             entries.entry(r.sheet.clone()).or_default().insert(r.field);
@@ -936,9 +962,10 @@ impl Replica {
                 continue;
             }
             let (Some(si), Some(host)) = (self.index_of(wb, id), book.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
-            let (crdt, keys) = sheet_fields(&doc, &self.link.media, host);
+            let (crdt, keys, kept) = sheet_fields(&doc, &self.link.media, (host, &book));
+            self.kept.insert(id.clone(), kept);
             let take: Vec<&str> = changed.iter().copied().collect();
-            wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &take, &crdt));
+            wb.sheets[si] = Arc::new(sheet_from(&self.link.media, &wb.sheets[si], &take, &crdt));
             self.keys.insert(id.clone(), keys);
             applied.structure |= inbox.entries.contains_key(id);
         }
@@ -1013,9 +1040,10 @@ impl Replica {
                 Some(s) => Arc::new(Sheet { name: name.clone(), ..(**s).clone() }),
                 None => {
                     let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
-                    let (sheet, fragile, keys) =
+                    let (sheet, fragile, keys, kept) =
                         read_sheet((doc, &self.link.media), host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
                     self.fragile.insert(id.clone(), fragile);
+                    self.kept.insert(id.clone(), kept);
                     self.keys.insert(id.clone(), keys);
                     self.ids.insert(sheet.uid.get(), id.clone());
                     loaded.insert(id.clone());
@@ -1066,7 +1094,7 @@ impl Replica {
         }
         let names = sheet_names(&self.ids, wb);
         let book_now = book(&names, |id| self.lines.get(id));
-        applied.macros |= fields_from_doc((doc, &self.link.media), wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys));
+        applied.macros |= fields_from_doc((doc, &self.link.media), wb, (&self.ids, &book_now), (&mut self.keys, &mut self.name_keys, &mut self.kept));
         for (id, (old, _)) in &moved {
             let (Some(si), Some(host)) = (self.index_of(wb, id), book_now.sheets.iter().find(|s| s.id == id.as_str())) else { continue };
             let mut sheet = (*wb.sheets[si]).clone();
@@ -1233,6 +1261,8 @@ impl Replica {
         if let Some(label) = step {
             self.journal.begin(self.link.peer(), label);
         }
+        let before: HashMap<String, Lines> =
+            edits.iter().filter_map(|(uid, _)| self.ids.get(uid)).filter_map(|id| Some((id.clone(), self.lines.get(id)?.clone()))).collect();
         let edits = self.write_lines(&doc, new, edits)?;
         let normal = new.styles.get(StyleId::DEFAULT);
         if full || normal != old.styles.get(StyleId::DEFAULT) {
@@ -1242,10 +1272,13 @@ impl Replica {
             loro(meta.insert(NORMAL_KEY, raw.clone().unwrap_or_default()))?;
             self.journal.record(schema::META, NORMAL_KEY, was, raw);
         }
-        let names = self.write_sheets(&doc, old, new, &edits)?;
-        let keys = if full { WORKBOOK_REST.to_vec() } else { fields::workbook_changes(old, new) };
+        let names = self.write_sheets(&doc, old, new, (&edits, &before))?;
+        let mut keys = if full { WORKBOOK_REST.to_vec() } else { fields::workbook_changes(old, new) };
+        if !edits.is_empty() && !self.name_keys.is_empty() && !keys.contains(&NAMES_FIELD) {
+            keys.push(NAMES_FIELD);
+        }
         if !keys.is_empty() {
-            self.write_workbook(&doc, old, new, &keys)?;
+            self.write_workbook(&doc, (old, new), &keys, !edits.is_empty())?;
         }
         let moved: Vec<&str> =
             moved.iter().filter_map(|u| self.ids.get(u)).filter(|id| self.pending.typed.contains(*id)).map(String::as_str).collect();
@@ -1289,15 +1322,21 @@ impl Replica {
         Ok(())
     }
 
-    fn write_workbook(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, keys: &[&str]) -> Result<(), Error> {
+    /// Writes the workbook's `keys`. When lines `moved`, a name is written unless the document's own
+    /// text already reads as it, for the text follows the lines.
+    fn write_workbook(&mut self, doc: &LoroDoc, (old, new): (&Workbook, &Workbook), keys: &[&str], moved: bool) -> Result<(), Error> {
         let json = fields::workbook_json(new);
         let whole: Vec<&str> = keys.iter().copied().filter(|k| *k != NAMES_FIELD).collect();
         put(&mut Blocks::new(doc, &self.link.media, schema::WORKBOOK.to_string(), &mut self.pending.writes, Some(&mut self.journal)), &whole, &json)?;
         if keys.contains(&NAMES_FIELD) {
-            let old_json = fields::workbook_json(old);
             let ids: Vec<String> = new.sheets.iter().map(|s| self.ids.get(&s.uid.get()).cloned().unwrap_or_default()).collect();
-            let mut w = Blocks::new(doc, &self.link.media, schema::NAMES.to_string(), &mut self.pending.writes, Some(&mut self.journal));
-            self.name_keys = loro(blocks::write_names(&mut w, (old_json.get(NAMES_FIELD), &self.name_keys), json.get(NAMES_FIELD), &ids))?;
+            let sheets = sheet_names(&self.ids, new);
+            let lines = &self.lines;
+            let book = book(&sheets, |id| lines.get(id));
+            let was = if moved { Some(blocks::names_now(&self.name_keys, &book)) } else { fields::workbook_json(old).remove(NAMES_FIELD) };
+            let mut w =
+                Blocks::new(doc, &self.link.media, schema::NAMES.to_string(), &mut self.pending.writes, Some(&mut self.journal)).coded(None, &book);
+            self.name_keys = loro(blocks::write_names(&mut w, (was.as_ref(), &self.name_keys), json.get(NAMES_FIELD), &ids))?;
         }
         Ok(())
     }
@@ -1363,17 +1402,28 @@ impl Replica {
         Ok((fresh, names))
     }
 
-    fn write_sheets(&mut self, doc: &LoroDoc, old: &Workbook, new: &Workbook, edits: &HashMap<u64, Vec<Edit>>) -> Result<bool, Error> {
+    fn write_sheets(
+        &mut self,
+        doc: &LoroDoc,
+        old: &Workbook,
+        new: &Workbook,
+        (edits, before_lines): (&HashMap<u64, Vec<Edit>>, &HashMap<String, Lines>),
+    ) -> Result<bool, Error> {
         let (fresh, mut names) = self.write_sheet_list(doc, old, new)?;
         let old_by_uid: HashMap<u64, &Arc<Sheet>> = old.sheets.iter().map(|s| (s.uid.get(), s)).collect();
         let new_names = sheet_names(&self.ids, new);
         let lines = &self.lines;
+        let old_names = sheet_names(&self.ids, old);
+        let old_book = book(&old_names, |id| before_lines.get(id).or_else(|| lines.get(id)));
         let book = book(&new_names, |id| lines.get(id));
         let empty = Sheet::new("");
+        let moved_ids: Vec<&str> = edits.keys().filter_map(|uid| self.ids.get(uid)).map(String::as_str).collect();
         for sheet in &new.sheets {
             let Some(id) = self.ids.get(&sheet.uid.get()) else { continue };
             let before = if fresh.contains(&sheet.uid.get()) { None } else { old_by_uid.get(&sheet.uid.get()).copied() };
-            if before.is_some_and(|o| Arc::ptr_eq(o, sheet)) {
+            // Its objects may read lines that moved on another sheet.
+            let reads_moved = !moved_ids.is_empty() && self.keys.get(id).is_some_and(|k| blocks::reads_sheet(k, &moved_ids));
+            if !reads_moved && before.is_some_and(|o| Arc::ptr_eq(o, sheet)) {
                 continue;
             }
             let meta = doc.get_map(&*schema::sheet_root(id));
@@ -1387,19 +1437,37 @@ impl Replica {
             }
             let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
             let sheet_edits = edits.get(&sheet.uid.get()).map_or(&[][..], Vec::as_slice);
-            let keys = match before {
+            let mut keys = match before {
                 Some(o) => fields::sheet_changes(o, sheet),
                 None => SHEET_REST.to_vec(),
             };
+            // Not on a plain keystroke: a sheet can have a hundred thousand merged areas.
+            let (json, old_json) = if keys.is_empty() && sheet_edits.is_empty() && !reads_moved {
+                Default::default()
+            } else {
+                (sheet_json(&self.link.media, sheet, true), before.map(|o| sheet_json(&self.link.media, o, false)).unwrap_or_default())
+            };
+            if !keys.contains(&"merges") && !sheet_edits.is_empty() && self.keys.get(id).is_some_and(|k| k.contains_key(blocks::COLLAPSED)) {
+                keys.push("merges");
+            }
+            if !sheet_edits.is_empty() || reads_moved {
+                // Lines that moved change what the ranges kept by id read as, so every object the
+                // sheet has is written again if what the document holds no longer reads as it.
+                let held = |k: &str| [&json, &old_json].iter().any(|f| f.get(k).is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())));
+                let all: Vec<&'static str> = SHEET_LISTS.iter().chain(ranges::WHOLE).copied().collect();
+                let more: Vec<&'static str> = all.into_iter().filter(|k| !keys.contains(k) && held(k)).collect();
+                keys.extend(more);
+            }
             if !keys.is_empty() {
                 let written = self.pending.writes.len();
-                let (json, old_json) = (fields::sheet_json(sheet), before.map(|o| fields::sheet_json(o)).unwrap_or_default());
                 let whole: Vec<&str> = keys.iter().copied().filter(|k| fields::kept_whole(k)).collect();
                 put(
-                    &mut Blocks::new(doc, &self.link.media, schema::sheet_root(id), &mut self.pending.writes, Some(&mut self.journal)),
+                    &mut Blocks::new(doc, &self.link.media, schema::sheet_root(id), &mut self.pending.writes, Some(&mut self.journal))
+                        .coded(Some(host), &book),
                     &whole,
                     &json,
                 )?;
+
                 let known = self.keys.entry(id.clone()).or_default();
                 let mut w = Blocks::new(doc, &self.link.media, schema::objects_root(id), &mut self.pending.writes, Some(&mut self.journal));
                 let (peer, next) = (self.link.peer(), &mut self.next_entry);
@@ -1407,11 +1475,47 @@ impl Replica {
                     *next += 1;
                     format!("{peer:x}.{}", *next)
                 };
+                let old_host = old_book.sheets.iter().find(|s| s.id == id.as_str());
                 for field in SHEET_LISTS.iter().copied().filter(|f| keys.contains(f)) {
                     let was = known.get(field).map_or(&[][..], Vec::as_slice);
-                    let now = loro(blocks::write_list(&mut w, field, (old_json.get(field), was), json.get(field), &mut mint))?;
-                    known.insert(field, now);
+                    let held: Vec<Json> = was.iter().map(|e| e.enc.clone()).collect();
+                    let (old_list, new_list, hidden) = match (old_json.get(field), json.get(field), old_host) {
+                        (Some(o), Some(n), Some(h)) => {
+                            let (o, n, hidden) = ranges::list_after(field, (o, n), &held, (h, &old_book), (host, &book));
+                            (Some(o), Some(n), hidden)
+                        }
+                        (o, n, h) => (
+                            o.zip(h).map(|(v, h)| ranges::list(field, v, h, &old_book).0),
+                            n.map(|v| ranges::list(field, v, host, &book).0),
+                            Vec::new(),
+                        ),
+                    };
+                    if field == "merges" {
+                        for e in known.remove(blocks::SHADOWED).unwrap_or_default() {
+                            loro(w.put(&format!("{field}/{}", e.key), None))?;
+                        }
+                    }
+                    let mut collapsed = Vec::new();
+                    if field == "merges" {
+                        let (grown, still) = blocks::grown_back(known.remove(blocks::COLLAPSED).unwrap_or_default(), host, &book);
+                        for e in grown {
+                            loro(w.put(&format!("{field}/{}", e.key), None))?;
+                        }
+                        collapsed = still;
+                    }
+                    let was = known.get(field).map_or(&[][..], Vec::as_slice);
+                    let now = loro(blocks::write_list(&mut w, field, (old_list.as_ref(), was), new_list.as_ref(), &mut mint))?;
+                    let mut hidden = hidden.into_iter().peekable();
+                    let (unseen, now): (Vec<_>, Vec<_>) = now.into_iter().enumerate().partition(|(at, _)| hidden.next_if_eq(at).is_some());
+                    if field == "merges" {
+                        collapsed.extend(unseen.into_iter().map(|(_, e)| e));
+                    }
+                    known.insert(field, now.into_iter().map(|(_, e)| e).collect());
+                    if !collapsed.is_empty() {
+                        known.insert(blocks::COLLAPSED, collapsed);
+                    }
                 }
+                self.kept.insert(id.clone(), encode_kept(&json, host, &book));
                 let mut w = Blocks::new(doc, &self.link.media, schema::attached_root(id), &mut self.pending.writes, Some(&mut self.journal));
                 for field in SHEET_ATTACHED.iter().copied().filter(|f| keys.contains(f)) {
                     loro(blocks::write_attached(&mut w, field, host, (old_json.get(field), json.get(field)), |at| forward(at, sheet_edits)))?;
@@ -1656,7 +1760,7 @@ fn fields_from_doc(
     (doc, media): (&LoroDoc, &Mutex<Media>),
     wb: &mut Workbook,
     (ids, book): (&HashMap<u64, String>, &Book<'_>),
-    (list_keys, name_keys): (&mut HashMap<String, ListKeys>, &mut Vec<Entry>),
+    (list_keys, name_keys, kept): (&mut HashMap<String, ListKeys>, &mut Vec<Entry>, &mut HashMap<String, usize>),
 ) -> bool {
     let differing = |model: &Fields, crdt: &Fields, keys: &[&'static str]| -> Vec<&'static str> {
         keys.iter().copied().filter(|k| !same_json(model.get(*k), crdt.get(*k))).collect()
@@ -1664,20 +1768,36 @@ fn fields_from_doc(
     for si in 0..wb.sheets.len() {
         let Some(id) = ids.get(&wb.sheets[si].uid.get()) else { continue };
         let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
-        let (crdt, keys) = sheet_fields(doc, media, host);
+        let (crdt, keys, kept_here) = sheet_fields(doc, media, (host, book));
+        kept.insert(id.clone(), kept_here);
         list_keys.insert(id.clone(), keys);
-        let keys = differing(&fields::sheet_json(&wb.sheets[si]), &crdt, SHEET_REST);
+        let keys = differing(&sheet_json(media, &wb.sheets[si], false), &crdt, SHEET_REST);
         if !keys.is_empty() {
-            wb.sheets[si] = Arc::new(fields::sheet_from(&wb.sheets[si], &keys, &crdt));
+            wb.sheets[si] = Arc::new(sheet_from(media, &wb.sheets[si], &keys, &crdt));
+        } else if lock(media).waits(&wb.sheets[si]) {
+            lock(media).fill(Arc::make_mut(&mut wb.sheets[si]));
         }
     }
-    let (crdt, names) = workbook_fields(doc, &model_ids(ids, wb));
+    let (crdt, names) = workbook_fields(doc, &model_ids(ids, wb), book);
     *name_keys = names;
     let keys = differing(&fields::workbook_json(wb), &crdt, WORKBOOK_REST);
     if !keys.is_empty() {
         *wb = fields::workbook_from(wb, &keys, &crdt);
     }
     keys.contains(&"macros")
+}
+
+/// [`fields::sheet_json`] with hashes for the pictures' bytes.
+fn sheet_json(media: &Mutex<Media>, sheet: &Sheet, send: bool) -> Fields {
+    let hashed = lock(media).hashed_sheet(sheet, send);
+    fields::sheet_json(hashed.as_ref().unwrap_or(sheet))
+}
+
+/// [`fields::sheet_from`] with the pictures' bytes that are here.
+fn sheet_from(media: &Mutex<Media>, base: &Sheet, keys: &[&str], crdt: &Fields) -> Sheet {
+    let mut sheet = fields::sheet_from(base, keys, crdt);
+    lock(media).fill(&mut sheet);
+    sheet
 }
 
 fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
@@ -1690,19 +1810,51 @@ fn same_json(a: Option<&Json>, b: Option<&Json>) -> bool {
     a == b || (empty(a) && empty(b))
 }
 
-fn sheet_fields(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<'_>) -> (Fields, ListKeys) {
+fn sheet_fields(doc: &LoroDoc, media: &Mutex<Media>, (host, book): (&SheetLines<'_>, &Book<'_>)) -> (Fields, ListKeys, usize) {
     let mut crdt = read_fields(&doc.get_map(&*schema::sheet_root(host.id)));
     crdt.retain(|k, _| fields::kept_whole(k));
-    let (lists, keys) = blocks::read_lists(doc, media, host.id);
+    let kept = decode_whole(&mut crdt, host, book);
+    let (lists, keys, kept_in_lists) = blocks::read_lists(doc, media, host, book);
     crdt.extend(lists);
     crdt.extend(blocks::read_attached(doc, media, host));
-    (crdt, keys)
+    (crdt, keys, kept + kept_in_lists)
 }
 
-fn workbook_fields(doc: &LoroDoc, sheet_ids: &[String]) -> (Fields, Vec<Entry>) {
+fn decode_whole(crdt: &mut Fields, host: &SheetLines<'_>, book: &Book<'_>) -> usize {
+    let mut kept = 0;
+    for field in ranges::WHOLE {
+        let Some(v) = crdt.get_mut(*field) else { continue };
+        let mut walk = Walk::new(Dir::Decode, Some(host), book);
+        if !walk.whole(field, v) {
+            *v = Json::Null;
+        }
+        kept += walk.kept;
+    }
+    kept
+}
+
+fn encode_kept(json: &Fields, host: &SheetLines<'_>, book: &Book<'_>) -> usize {
+    let mut kept = 0;
+    for field in SHEET_LISTS.iter().copied().chain(ranges::WHOLE.iter().copied()) {
+        let Some(v) = json.get(field) else { continue };
+        let mut v = v.clone();
+        let mut walk = Walk::new(Dir::Encode, Some(host), book);
+        if ranges::WHOLE.contains(&field) {
+            walk.whole(field, &mut v);
+        } else if let Json::Array(items) = &mut v {
+            items.iter_mut().for_each(|e| {
+                walk.entry(field, e);
+            });
+        }
+        kept += walk.kept;
+    }
+    kept
+}
+
+fn workbook_fields(doc: &LoroDoc, sheet_ids: &[String], book: &Book<'_>) -> (Fields, Vec<Entry>) {
     let mut crdt = read_fields(&doc.get_map(schema::WORKBOOK));
     crdt.remove(NAMES_FIELD);
-    let (names, keys) = blocks::read_names(doc, sheet_ids);
+    let (names, keys) = blocks::read_names(doc, sheet_ids, book);
     if let Some(names) = names {
         crdt.insert(NAMES_FIELD.to_string(), names);
     }
@@ -1790,7 +1942,7 @@ fn longest_common(a: &[u64], b: &[u64]) -> HashSet<u64> {
 
 fn put(w: &mut Blocks<'_>, keys: &[&str], json: &Fields) -> Result<(), Error> {
     for key in keys {
-        loro(w.put(key, json.get(*key).map(Json::to_string)))?;
+        loro(w.put(key, json.get(*key).map(|v| w.whole(key, v).to_string())))?;
     }
     Ok(())
 }
@@ -1972,9 +2124,9 @@ fn read_sheet(
     base: &Sheet,
     table: &mut StyleTable,
     cache: &mut Styles,
-) -> (Sheet, HashSet<(Line, Line)>, ListKeys) {
-    let (crdt, keys) = sheet_fields(doc, media, host);
-    let mut sheet = fields::sheet_from(base, SHEET_REST, &crdt);
+) -> (Sheet, HashSet<(Line, Line)>, ListKeys, usize) {
+    let (crdt, keys, kept) = sheet_fields(doc, media, (host, book));
+    let mut sheet = sheet_from(media, base, SHEET_REST, &crdt);
     sheet.rows = read_formats(doc, host.id, true, host.rows, table, cache);
     sheet.cols = read_formats(doc, host.id, false, host.cols, table, cache);
     let cells = &mut sheet.cells;
@@ -1995,16 +2147,18 @@ fn read_sheet(
             }
         },
     );
-    (sheet, fragile, keys)
+    (sheet, fragile, keys, kept)
 }
 
-/// Whether `p` holds file content a room leaves out: all of it but the chart sheets and the
+/// Whether `p` holds file content a room leaves out: all of it but the chart sheets it can hold and the
 /// `fileVersion` element, which the room keeps, and the original parts of embedded charts, which
 /// [`chart_details_left_out`] judges.
 fn kept_for_the_file(p: Option<&Arc<Preserved>>) -> bool {
     p.is_some_and(|p| {
-        let elements = p.elements.iter().filter(|e| e.slot != "fileVersion").cloned().collect();
-        !Preserved { sheets: Vec::new(), charts: Vec::new(), elements, ..(**p).clone() }.is_empty()
+        let mut rest = p.without_native_chart_sheets();
+        rest.elements.retain(|e| e.slot != "fileVersion");
+        rest.charts.clear();
+        !rest.is_empty()
     })
 }
 

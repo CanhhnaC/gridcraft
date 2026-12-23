@@ -38,7 +38,7 @@ use crate::axis::Line;
 
 /// The CRDT schema version. A room written with another number is not opened; one that changes
 /// to another number while open stops syncing and turns read-only.
-pub const SCHEMA: u32 = 3;
+pub const SCHEMA: u32 = 4;
 
 pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";
