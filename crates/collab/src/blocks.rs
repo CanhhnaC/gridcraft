@@ -38,7 +38,7 @@ use serde_json::{Map, Value as Json};
 
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS};
 use crate::formula::{Book, SheetLines};
-use crate::media::{self, Media};
+use crate::media::Media;
 use crate::ranges::{self, Dir, Walk};
 use crate::replica::lock;
 use crate::schema;
@@ -152,17 +152,6 @@ fn read_block(text: &str) -> Option<(f64, Json)> {
     Some((z, block.remove("v")?))
 }
 
-/// [`fields::reads`] of a sheet's entry as the document holds it, a picture without its bytes.
-fn reads(field: &str, v: &mut Json) -> bool {
-    let data = match v.get_mut("data") {
-        Some(Json::String(data)) if media::PICTURES.contains(&field) && media::holds(data) => std::mem::take(data),
-        _ => return fields::reads(field, v),
-    };
-    let reads = fields::reads(field, v);
-    v["data"] = Json::String(data);
-    reads
-}
-
 fn sorted(mut found: Vec<(f64, String, Json, Json)>) -> (Vec<Json>, Vec<Entry>) {
     found.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     found.into_iter().map(|(z, key, v, enc)| (v, Entry { key, z, enc })).unzip()
@@ -176,11 +165,12 @@ pub(crate) fn read_lists(doc: &LoroDoc, media: &Mutex<Media>, host: &SheetLines<
     let mut walk = Walk::new(Dir::Decode, Some(host), book);
     doc.get_map(&*schema::objects_root(id)).for_each(|key, value| {
         let (Some((field, k)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_LISTS), value) else { return };
-        let Some((z, mut v)) = read_block(untag(&text)) else { return };
-        let enc = media.resolved((id, field), v.clone());
+        let Some((z, v)) = read_block(untag(&text)) else { return };
+        let enc = media.readable((id, field), v);
+        let mut v = enc.clone();
         if walk.entry(field, &mut v) {
-            if reads(field, &mut v) {
-                found.entry(field).or_default().push((z, k.to_string(), media.resolved((id, field), v), enc));
+            if fields::reads(field, &v) {
+                found.entry(field).or_default().push((z, k.to_string(), v, enc));
             }
         } else if field == "merges" && ranges::range_pos(&v).is_some() {
             collapsed.push(Entry { key: k.to_string(), z, enc });
@@ -487,13 +477,13 @@ pub(crate) fn read_attached(doc: &LoroDoc, media: &Mutex<Media>, lines: &SheetLi
     doc.get_map(&*schema::attached_root(lines.id)).for_each(|key, value| {
         let (Some((field, cell)), ValueOrContainer::Value(LoroValue::String(text))) = (split_key(key, SHEET_ATTACHED), value) else { return };
         let Some((row, col)) = schema::parse_cell_key(cell) else { return };
-        let (Some(r), Some(c), Ok(mut v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(untag(&text))) else {
+        let (Some(r), Some(c), Ok(v)) = (lines.rows.index_of(&row), lines.cols.index_of(&col), serde_json::from_str::<Json>(untag(&text))) else {
             return;
         };
-        if !reads(field, &mut v) {
-            return;
+        let v = media.readable((lines.id, field), v);
+        if fields::reads(field, &v) {
+            found.entry(field).or_default().push((CellRef::new(r, c), v));
         }
-        found.entry(field).or_default().push((CellRef::new(r, c), media.resolved((lines.id, field), v)));
     });
     found.into_iter().filter_map(|(field, entries)| Some((field.to_string(), attached_json(field, entries)?))).collect()
 }

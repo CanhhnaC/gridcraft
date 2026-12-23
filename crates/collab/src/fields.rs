@@ -405,7 +405,9 @@ fn overlay<T: serde::de::DeserializeOwned>(base: Fields, keys: &[&str], crdt: &F
 #[allow(clippy::cognitive_complexity)] // One exhaustive field list, so a new `Sheet` field stops the build here.
 pub(crate) fn sheet_from(base: &Sheet, keys: &[&str], crdt: &Fields) -> Sheet {
     let default = sheet_object(&Sheet::new(base.name.clone()));
-    let Some(new) = overlay::<Sheet>(sheet_object(base), keys, crdt, &default) else { return base.clone() };
+    // Only `keys` are taken from what this reads, and the pictures' bytes are most of a sheet.
+    let light = Sheet { images: Vec::new(), cell_pictures: Default::default(), ..base.clone() };
+    let Some(new) = overlay::<Sheet>(sheet_object(&light), keys, crdt, &default) else { return base.clone() };
     let take = |k: &str| keys.contains(&k);
     macro_rules! pick {
         ($field:ident) => {

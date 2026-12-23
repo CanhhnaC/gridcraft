@@ -878,6 +878,45 @@ fn a_picture_travels_as_its_hash_and_shows_once_its_bytes_arrive() {
 }
 
 #[test]
+fn copies_of_a_picture_hold_its_bytes_once_however_the_sheet_is_read() {
+    let png: Vec<u8> = [0x89, b'P', b'N', b'G'].into_iter().chain((0..4000u32).map(|i| (i * 7) as u8)).collect();
+    let mut p = room(2);
+    p[0].run("insert.picture", json!({"base64": gridcraft_engine::io::base64_encode(&png), "at": "B2"})).unwrap();
+    let (hash, _) = p[0].link.take_media().remove(0);
+    exchange(&mut p);
+    let sheet =
+        p[1].link.doc().get_movable_list("sheets").get(0).and_then(|v| v.into_value().ok()).and_then(|v| v.into_string().ok()).unwrap().to_string();
+    let map = p[1].link.doc().get_map(&*format!("objects:{sheet}"));
+    let mut text = String::new();
+    map.for_each(|_, v| text = v.into_value().unwrap().into_string().unwrap().to_string());
+    let mut block: Json = serde_json::from_str(&text[text.find('{').unwrap()..]).unwrap();
+    for i in 0..5 {
+        block["v"]["id"] = json!(i + 100);
+        map.insert(&format!("images/z.{i}"), block.to_string()).unwrap();
+    }
+    p[1].link.doc().commit();
+    exchange(&mut p);
+    let shared = |q: &Peer| {
+        let images = &q.wb().sheets[0].images;
+        assert_eq!(images.len(), 6);
+        assert!(images.iter().skip(1).all(|i| *i.data == png && std::sync::Arc::ptr_eq(&i.data, &images[1].data)));
+    };
+    shared(&p[0]);
+    p[0].run("home.insertRows", json!({"rows": "1"})).unwrap();
+    assert!(p[1].link.put_media(&hash, png.clone()));
+    let rows = p[0].take().unwrap();
+    p[1].receive(&rows);
+    shared(&p[0]);
+    shared(&p[1]);
+    p[1].run("home.insertSheet", json!({})).unwrap();
+    exchange(&mut p);
+    shared(&p[0]);
+    shared(&p[1]);
+    assert!(p[0].link.take_media().is_empty() && p[1].link.take_media().is_empty(), "the store has the picture");
+    same(&p);
+}
+
+#[test]
 fn every_kind_of_object_reaches_a_session_that_joins_later() {
     let mut p = room(1);
     p[0].run("range.setValues", json!({"range": "A1", "values": [[1, 2], [3, 4], [5, 6]]})).unwrap();
