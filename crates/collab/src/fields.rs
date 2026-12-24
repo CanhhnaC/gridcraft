@@ -9,8 +9,9 @@
 //!   ([`crate::blocks`]), and read back into the same JSON;
 //! - *view*: this window's view (active sheet, selection, scroll, zoom, view mode, formulas shown),
 //!   never synced;
-//! - *runtime*: not serialized (identity, caches, parts kept only for the file the workbook came
-//!   from); a replica keeps its own, and a replica that joins starts without them.
+//! - *runtime*: not serialized (identity, caches); a replica keeps its own, and a replica that
+//!   joins starts without them. Parts kept only for the file the workbook came from travel apart
+//!   ([`crate::file_parts`]).
 
 use std::sync::Arc;
 
@@ -23,6 +24,7 @@ use gridcraft_model::{
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 
+use crate::file_parts::with_chart_sheets;
 use crate::styles::Styles;
 
 pub(crate) type Fields = Map<String, Json>;
@@ -508,7 +510,7 @@ pub(crate) fn workbook_from(base: &Workbook, keys: &[&str], crdt: &Fields) -> Wo
         preserved: match (take("chart_sheets"), take(FILE_VERSION)) {
             (false, false) => base.preserved.clone(),
             (sheets, version) => with_file_version(
-                if sheets { new.preserved } else { base.preserved.clone() },
+                if sheets { with_chart_sheets(base.preserved.as_ref(), new.preserved.as_ref()) } else { base.preserved.clone() },
                 if version { crdt.get(FILE_VERSION).and_then(Json::as_str) } else { file_version(base.preserved.as_ref()) },
             ),
         },

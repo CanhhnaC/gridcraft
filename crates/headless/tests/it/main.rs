@@ -87,7 +87,7 @@ fn what_the_room_leaves_out_is_said() {
 }
 
 #[test]
-fn a_chart_sheet_goes_through_the_room_and_only_what_stays_behind_is_said() {
+fn a_chart_sheet_goes_through_the_room_beside_the_files_other_parts() {
     use gridcraft_engine::model::preserved::{Preserved, PreservedPart, PreservedRel, PreservedSheet};
     let office = |kind: &str| format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}");
     let mut wb = Workbook::new();
@@ -122,8 +122,18 @@ fn a_chart_sheet_goes_through_the_room_and_only_what_stays_behind_is_said() {
         ..Default::default()
     });
     wb.preserved = Some(Arc::new(kept));
-    let room = import(&xlsx(&wb), &Limits::default()).unwrap();
-    assert_eq!(room.left_out.len(), 1, "{:?}", room.left_out);
+    let file = xlsx(&wb);
+    let room = import(&file, &Limits::default()).unwrap();
+    assert_eq!(room.left_out, Vec::<String>::new());
+    let back = read(&export(&room.snapshot, &room.media, &Limits::default()).unwrap());
+    let kept = back.preserved.as_ref().expect("both are kept");
+    assert_eq!((kept.sheets.len(), kept.parts.len()), (1, 2));
+    let sorted = |wb: &Workbook| {
+        let mut parts = wb.preserved.as_ref().map(|p| p.parts.clone()).unwrap_or_default();
+        parts.sort_by(|a, b| a.name.cmp(&b.name));
+        parts
+    };
+    assert_eq!(sorted(&back), sorted(&read(&xlsx(&read(&file)))), "as a save with no room between writes them");
 }
 
 #[test]
@@ -174,4 +184,132 @@ fn the_file_version_an_excel_file_names_its_writer_with_comes_back_in_the_export
     let back = read(&export(&room.snapshot, &room.media, &Limits::default()).unwrap());
     let kept = back.preserved.as_ref().and_then(|p| p.elements.iter().find(|e| e.slot == "fileVersion")).map(|e| e.xml.as_str());
     assert_eq!(kept, Some(excel));
+}
+
+/// A workbook file as another app writes it: custom XML, a link to another workbook, a query table
+/// and printer settings on the second sheet, a chart with a style of its own and a table style.
+fn with_file_parts() -> Vec<u8> {
+    use gridcraft_engine::model::preserved::{
+        Preserved, PreservedPart, PreservedRel, PreservedTableStyle, PreservedTableStyleElement, PreservedTableStyles, PreservedXml,
+    };
+    let office = |kind: &str| format!("http://schemas.openxmlformats.org/officeDocument/2006/relationships/{kind}");
+    let part = |name: &str, content_type: &str, xml: &str, rels: Vec<PreservedRel>| PreservedPart {
+        name: name.into(),
+        content_type: content_type.into(),
+        data: Arc::from(xml.as_bytes()),
+        rels,
+        ..Default::default()
+    };
+    let rel =
+        |id: &str, kind: &str, target: &str, external: bool| PreservedRel { id: id.into(), rel_type: office(kind), target: target.into(), external };
+    let mut s = Session::new();
+    s.new_workbook();
+    s.execute("range.setValues", json!({"range": "A1", "values": [["Region", "Sales"], ["North", 120], ["South", 80]]})).unwrap();
+    s.execute("selection.set", json!({"range": "A1:B3"})).unwrap();
+    s.execute("insert.chart", json!({"type": "column", "title": "Sales", "at": "D2"})).unwrap();
+    s.execute("home.insertSheet", json!({"name": "Second"})).unwrap();
+    let mut wb = read(&xlsx(&s.doc().unwrap().wb));
+    let charts = wb.sheets.iter().position(|sheet| !sheet.charts.is_empty()).unwrap();
+    let mut kept = (**wb.sheets[charts].preserved.as_ref().expect("the chart's part is kept")).clone();
+    let xml = String::from_utf8(kept.charts[0].parts[0].data.to_vec()).unwrap();
+    kept.charts[0].parts[0].data = xml.replace("<c:chart>", "<c:date1904 val=\"0\"/><c:chart>").into_bytes().into();
+    Arc::make_mut(&mut wb.sheets[charts]).preserved = Some(Arc::new(kept));
+    let link = r#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><externalBook r:id="rId1"><sheetNames><sheetName val="Prices"/></sheetNames></externalBook></externalLink>"#;
+    let sheetml = |kind: &str| format!("application/vnd.openxmlformats-officedocument.spreadsheetml.{kind}+xml");
+    wb.preserved = Some(Arc::new(Preserved {
+        rels: vec![
+            rel("custom1", "customXml", "customXml/item1.xml", false),
+            rel("link1", "externalLink", "xl/externalLinks/externalLink1.xml", false),
+            rel("data1", "connections", "xl/connections.xml", false),
+        ],
+        parts: vec![
+            part("customXml/item1.xml", "application/xml", "<note/>", vec![]),
+            part("xl/externalLinks/externalLink1.xml", &sheetml("externalLink"), link, vec![rel("rId1", "externalLinkPath", "prices.xlsx", true)]),
+            part(
+                "xl/connections.xml",
+                &sheetml("connections"),
+                r#"<connections xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><connection id="1" name="Data" type="6" refreshedVersion="6"/></connections>"#,
+                vec![],
+            ),
+        ],
+        elements: vec![PreservedXml {
+            slot: "externalReferences".into(),
+            xml: r#"<externalReferences xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><externalReference r:id="link1"/></externalReferences>"#.into(),
+        }],
+        ..Default::default()
+    }));
+    let second = wb.sheets.iter().position(|sheet| sheet.name == "Second").unwrap();
+    Arc::make_mut(&mut wb.sheets[second]).preserved = Some(Arc::new(Preserved {
+        rels: vec![
+            rel("query1", "queryTable", "xl/queryTables/queryTable1.xml", false),
+            rel("print1", "printerSettings", "xl/printerSettings/printerSettings1.bin", false),
+        ],
+        parts: vec![
+            part(
+                "xl/queryTables/queryTable1.xml",
+                &sheetml("queryTable"),
+                r#"<queryTable xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" name="ExternalData_1" connectionId="1"/>"#,
+                vec![],
+            ),
+            part(
+                "xl/printerSettings/printerSettings1.bin",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.printerSettings",
+                "a printer",
+                vec![],
+            ),
+        ],
+        elements: vec![PreservedXml { slot: "pageSetup".into(), xml: "print1".into() }],
+        ..Default::default()
+    }));
+    let whole = PreservedTableStyleElement { kind: "wholeTable".into(), size: None, dxf: Some(0) };
+    wb.preserved_table_styles = Some(Arc::new(PreservedTableStyles {
+        default_table: Some("Accent".into()),
+        styles: vec![PreservedTableStyle { name: "Accent".into(), table: Some(true), pivot: Some(false), elements: vec![whole] }],
+        dxfs: vec![(r#"<dxf xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><font><b/></font></dxf>"#.into(), None)],
+        ..Default::default()
+    }));
+    xlsx(&wb)
+}
+
+#[test]
+fn an_export_keeps_the_parts_of_the_file_gridcraft_does_not_edit() {
+    let file = with_file_parts();
+    let before = read(&file);
+    let parts = before.preserved.as_ref().map_or(0, |p| p.parts.len());
+    assert_eq!((parts, before.preserved_table_styles.is_some()), (3, true), "the file holds them");
+    let of_sheets: Vec<_> = before.sheets.iter().filter_map(|sheet| sheet.preserved.as_ref()).map(|p| (p.charts.len(), p.parts.len())).collect();
+    assert!(of_sheets.contains(&(1, 0)) && of_sheets.contains(&(0, 2)), "and so do its sheets: {of_sheets:?}");
+
+    let room = import(&file, &Limits::default()).unwrap();
+    assert!(!room.left_out.iter().any(|said| said.contains("GridCraft doesn't")), "{:?}", room.left_out);
+    // What a save of the opened file writes, with no room between.
+    let saved = read(&xlsx(&before));
+    let back = read(&export(&room.snapshot, &room.media, &Limits::default()).unwrap());
+    assert_eq!(back.preserved, saved.preserved);
+    assert_eq!(back.preserved_table_styles, saved.preserved_table_styles);
+    for (back, saved) in back.sheets.iter().zip(&saved.sheets) {
+        assert_eq!(back.preserved, saved.preserved, "{}", saved.name);
+    }
+}
+
+#[test]
+fn an_export_without_the_bytes_of_the_file_parts_is_refused() {
+    let room = import(&with_file_parts(), &Limits::default()).unwrap();
+    let [(hash, _)] = &room.media[..] else { panic!("one blob: {}", room.media.len()) };
+    assert_eq!(media_refs(&room.snapshot).unwrap(), std::slice::from_ref(hash));
+    assert!(matches!(export(&room.snapshot, &[], &Limits::default()), Err(Error::MissingMedia(h)) if h == [hash.clone()]));
+}
+
+#[test]
+fn an_export_of_file_parts_that_do_not_read_is_refused() {
+    let picture = import(&xlsx(&with_picture()), &Limits::default()).unwrap();
+    // The hash of bytes that are no file parts, and a name that is no hash.
+    for named in [picture.media[0].0.as_str(), "elsewhere"] {
+        let doc = gridcraft_engine::collab::loro::LoroDoc::new();
+        doc.import(&picture.snapshot).unwrap();
+        doc.get_map("meta").insert("file_parts", named).unwrap();
+        doc.commit();
+        let snapshot = doc.export(gridcraft_engine::collab::loro::ExportMode::Snapshot).unwrap();
+        assert!(matches!(export(&snapshot, &picture.media, &Limits::default()), Err(Error::FileParts)), "{named}");
+    }
 }

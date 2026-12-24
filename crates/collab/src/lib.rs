@@ -11,6 +11,7 @@ mod blocks;
 mod cells;
 mod conflict;
 mod fields;
+mod file_parts;
 mod formula;
 mod media;
 mod presence;

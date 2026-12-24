@@ -14,15 +14,16 @@
 //! | `gridcraft:collab-presence` | | `bytes`, where this person is |
 //! | `gridcraft:collab-peer` | `peer`, `name`, `color`, `bytes` | another person's presence; empty `bytes` clears it |
 //! | `gridcraft:collab-read-only` | `on` | read permission, a schema mismatch or a closed room |
-//! | `gridcraft:collab-media-take` | | `items`, `{sha256, bytes}` for each picture to upload |
-//! | `gridcraft:collab-media-missing` | | `hashes`, the pictures the workbook shows without their bytes |
-//! | `gridcraft:collab-media-put` | `sha256`, `bytes` | a picture's bytes, refused when they don't hash to `sha256` |
+//! | `gridcraft:collab-media-take` | | `items`, `{sha256, bytes}` for each picture, and the file's parts, to upload |
+//! | `gridcraft:collab-media-missing` | | `hashes`, the bytes the room names that this page lacks |
+//! | `gridcraft:collab-media-put` | `sha256`, `bytes` | those bytes, refused when they don't hash to `sha256` |
 //!
-//! Pictures never travel in the document, only their SHA-256 (the binding's `attachMedia`: the
-//! page uploads and downloads them through the room's media API).
+//! Pictures and the parts of the file GridCraft doesn't edit never travel in the document, only
+//! their SHA-256 (the binding's `attachMedia`: the page uploads and downloads them through the
+//! room's media API).
 //!
 //! GridCraft dispatches `gridcraft:collab-local` when `take` would return something,
-//! `gridcraft:collab-media` when there are pictures to upload or to download,
+//! `gridcraft:collab-media` when there are such bytes to upload or to download,
 //! `gridcraft:collab-presence-change` when this person moved, and `gridcraft:collab-stopped`
 //! (`detail.reason`) when the room could not be started or opened, or co-editing stopped (an
 //! update it could not take, or another schema). Seeding, opening and

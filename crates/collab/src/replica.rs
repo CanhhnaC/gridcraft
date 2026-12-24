@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use gridcraft_core::{CellRef, MAX_COLS, MAX_ROWS, RangeRef, Value};
 use gridcraft_formula::adjust::{Axis as EditAxis, Edit};
-use gridcraft_model::preserved::Preserved;
 use gridcraft_model::{Cell, LineInfo, Sheet, Style, StyleId, StyleTable, Workbook};
 use loro::event::{Diff, DiffEvent};
 use loro::{ContainerID, EventTriggerKind, ExportMode, LoroDoc, LoroMap, LoroMovableList, LoroValue, ValueOrContainer};
@@ -20,10 +19,11 @@ use crate::blocks::{self, Blocks, Entry, ListKeys, map_string};
 use crate::cells;
 use crate::conflict::{Notice, Pending, Tracker};
 use crate::fields::{self, Fields, NAMES_FIELD, SHEET_ATTACHED, SHEET_LISTS, SHEET_REST, WORKBOOK_REST};
+use crate::file_parts::{FileParts, Held};
 use crate::formula::{self, Book, SheetLines};
-use crate::media::Media;
+use crate::media::{self, Media};
 use crate::ranges::{self, Dir, Walk};
-use crate::schema::{self, LEFT_OUT_KEY, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
+use crate::schema::{self, FILE_PARTS_KEY, LEFT_OUT_KEY, NAME_KEY, NORMAL_KEY, Root, SCHEMA, SCHEMA_KEY};
 use crate::styles::{self, Styles};
 use crate::undo::{self, Journal, ListOp, Step, Write};
 
@@ -85,8 +85,8 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The byte side of a replica, which a host can hold apart from the model: the document, how much
-/// of this replica's own history it has already handed out, and the pictures' bytes, which travel
-/// apart from the document ([`crate::media`]). Clones share all three.
+/// of this replica's own history it has already handed out, and the bytes that travel apart from
+/// the document ([`crate::media`]). Clones share all three.
 #[derive(Clone)]
 pub struct Link {
     doc: LoroDoc,
@@ -106,21 +106,21 @@ impl Link {
         Link { doc: LoroDoc::new(), taken: Arc::new(AtomicI32::new(0)), media: Arc::default() }
     }
 
-    /// The pictures this replica wrote since the last call, by the sha256 of their bytes in hex:
+    /// The bytes this replica wrote a hash for since the last call, by that sha256 in hex:
     /// for the host to put in the room's media store, before the update that names them is sent.
     pub fn take_media(&self) -> Vec<(String, Arc<Vec<u8>>)> {
         lock(&self.media).take_outbox()
     }
 
-    /// The hashes of pictures the document names whose bytes this replica lacks: for the host to
-    /// fetch from the room's media store and hand to [`Link::put_media`]. Until then the pictures
-    /// show empty.
+    /// The hashes the document names whose bytes this replica lacks: for the host to fetch from the
+    /// room's media store and hand to [`Link::put_media`]. Until then pictures show empty, and a
+    /// file saved from here lacks the parts GridCraft doesn't edit.
     pub fn missing_media(&self) -> Vec<String> {
         lock(&self.media).missing()
     }
 
-    /// Takes `bytes` as the bytes of the picture `sha256` names; the next apply shows the pictures
-    /// that lacked them. Returns `false`, taking nothing, when they aren't its bytes.
+    /// Takes `bytes` as the bytes `sha256` names; the next apply gives them to what lacked them.
+    /// Returns `false`, taking nothing, when they aren't its bytes.
     pub fn put_media(&self, sha256: &str, bytes: Vec<u8>) -> bool {
         lock(&self.media).put(sha256, bytes)
     }
@@ -423,6 +423,7 @@ pub struct Replica {
     /// Places in each sheet's objects the document keeps as positions or sizes ([`ranges`]).
     kept: HashMap<String, usize>,
     name_keys: Vec<Entry>,
+    file_parts: Held,
     next_entry: u64,
     restate: Vec<Restate>,
     new_tiles: Vec<(String, String)>,
@@ -465,6 +466,7 @@ impl Replica {
             keys: HashMap::new(),
             kept: HashMap::new(),
             name_keys: Vec::new(),
+            file_parts: Held::default(),
             next_entry: 0,
             restate: Vec::new(),
             tracker: Tracker::default(),
@@ -491,12 +493,25 @@ impl Replica {
         let mut r = Replica::new(link, wb.clone());
         let meta = r.link.doc.get_map(schema::META);
         loro(meta.insert(SCHEMA_KEY, i64::from(SCHEMA)))?;
-        let left_out = left_out(&wb);
+        let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
+        r.write(&blank, &wb, (&[], &[]), None, true)?;
+        let mut left_out = left_out(&wb);
+        let parts = FileParts::of(&wb, &r.ids);
+        if !parts.is_empty() {
+            match parts.pack() {
+                Some(blob) => {
+                    let hash = lock(&r.link.media).keep_blob(blob);
+                    loro(meta.insert(FILE_PARTS_KEY, hash))?;
+                }
+                None => left_out.push(FILE_PARTS_LEFT_OUT.to_string()),
+            }
+        }
+        r.file_parts = Held::Here(parts);
         if !left_out.is_empty() {
             loro(meta.insert(LEFT_OUT_KEY, left_out.join("\n")))?;
         }
-        let blank = Workbook { sheets: Vec::new(), ..Workbook::new() };
-        r.write(&blank, &wb, (&[], &[]), None, true)?;
+        r.link.doc.set_next_commit_origin(PLAIN_ORIGIN);
+        r.link.doc.commit();
         r.tracker.reset(&r.link.doc);
         r.listen();
         Ok((r, left_out))
@@ -516,6 +531,7 @@ impl Replica {
         r.listen();
         let mut wb = (*r.synced).clone();
         r.reload(&mut wb);
+        r.receive_file_parts(&mut wb);
         r.tracker.reset(&r.link.doc);
         finish(&mut wb);
         r.synced = Arc::new(wb);
@@ -528,9 +544,46 @@ impl Replica {
     }
 
     /// What the workbook this room was seeded from held that the room doesn't, as its seed said
-    /// it: everyone who joins is told, not only the person who seeded it.
+    /// it, or that this replica can't read: everyone who joins is told, not only the person who
+    /// seeded it.
     pub fn left_out(&self) -> Vec<String> {
-        map_string(&self.link.doc.get_map(schema::META), LEFT_OUT_KEY).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
+        let said = map_string(&self.link.doc.get_map(schema::META), LEFT_OUT_KEY).unwrap_or_default();
+        let mut left_out: Vec<String> = said.lines().map(str::to_string).collect();
+        if self.file_parts_unreadable() {
+            left_out.push(FILE_PARTS_LEFT_OUT.to_string());
+        }
+        left_out
+    }
+
+    /// Whether the room names parts of its file that can't be used, so a save from here lacks them.
+    pub fn file_parts_unreadable(&self) -> bool {
+        matches!(self.file_parts, Held::Unreadable)
+    }
+
+    /// Gives `wb` the parts of the room's file once the document names them and their bytes are
+    /// here; until then their hash is among [`Link::missing_media`]. Returns whether that changed
+    /// what this replica holds.
+    fn receive_file_parts(&mut self, wb: &mut Workbook) -> bool {
+        if !matches!(self.file_parts, Held::Waiting) {
+            return false;
+        }
+        let Some(hash) = map_string(&self.link.doc.get_map(schema::META), FILE_PARTS_KEY) else { return false };
+        self.file_parts = if media::is_hash(&hash) {
+            let Some(blob) = lock(&self.link.media).blob(&hash) else { return false };
+            FileParts::unpack(&blob).map_or(Held::Unreadable, Held::Here)
+        } else {
+            Held::Unreadable
+        };
+        if let Held::Here(parts) = &self.file_parts {
+            parts.attach(wb, &self.ids);
+        }
+        true
+    }
+
+    /// The sheet to read the room's sheet `id` into when the model has none for it.
+    fn unread_sheet(&self, id: &str, name: &str) -> Sheet {
+        let preserved = if let Held::Here(parts) = &self.file_parts { parts.sheet(id) } else { None };
+        Sheet { preserved, ..Sheet::new(name) }
     }
 
     /// The model the document last matched.
@@ -538,8 +591,7 @@ impl Replica {
         &self.synced
     }
 
-    /// Whether imports changed the document, or pictures' bytes it lacked arrived, since the last
-    /// apply.
+    /// Whether imports changed the document, or bytes it lacked arrived, since the last apply.
     pub fn pending(&self) -> bool {
         !lock(&self.inbox).is_empty() || lock(&self.link.media).has_arrived()
     }
@@ -737,10 +789,12 @@ impl Replica {
     ) -> Result<Option<Arc<Workbook>>, Error> {
         self.heal_imports()?;
         let mut inbox = std::mem::take(&mut *lock(&self.inbox));
-        for (sheet, field) in lock(&self.link.media).take_arrived() {
+        let arrived = lock(&self.link.media).take_arrived();
+        let bytes_arrived = arrived.is_some();
+        for (sheet, field) in arrived.into_iter().flatten() {
             inbox.entries.entry(sheet).or_default().insert(field);
         }
-        if inbox.is_empty() {
+        if inbox.is_empty() && !bytes_arrived {
             return Ok(None);
         }
         if let Some(s) = room_schema(&self.link.doc)
@@ -750,7 +804,7 @@ impl Replica {
         }
         let mut wb = (**model).clone();
         let normal_changed = inbox.meta && read_normal(&self.link.doc) != *wb.styles.get(StyleId::DEFAULT);
-        let applied = if inbox.reload || normal_changed {
+        let mut applied = if inbox.reload || normal_changed {
             let applied = self.reload(&mut wb);
             self.tracker.reset(&self.link.doc);
             applied
@@ -771,6 +825,9 @@ impl Replica {
             }
             applied
         };
+        if self.receive_file_parts(&mut wb) && self.file_parts_unreadable() {
+            applied.notices.insert(Notice::FilePartsUnreadable);
+        }
         finish(&mut wb, &applied);
         self.synced = Arc::new(wb);
         Ok(Some(self.synced.clone()))
@@ -883,7 +940,7 @@ impl Replica {
         for host in &book.sheets {
             let base = match local.get(host.id) {
                 Some(s) => Sheet { name: host.name.to_string(), cells: Default::default(), ..(**s).clone() },
-                None => Sheet::new(host.name),
+                None => self.unread_sheet(host.id, host.name),
             };
             let (sheet, fragile, keys, kept) = read_sheet((&doc, &self.link.media), host, &book, &base, &mut wb.styles, &mut self.styles);
             self.fragile.insert(host.id.to_string(), fragile);
@@ -1046,7 +1103,7 @@ impl Replica {
                 None => {
                     let Some(host) = book.sheets.iter().find(|s| s.id == id.as_str()) else { continue };
                     let (sheet, fragile, keys, kept) =
-                        read_sheet((doc, &self.link.media), host, &book, &Sheet::new(name.clone()), &mut wb.styles, &mut self.styles);
+                        read_sheet((doc, &self.link.media), host, &book, &self.unread_sheet(id, name), &mut wb.styles, &mut self.styles);
                     self.fragile.insert(id.clone(), fragile);
                     self.kept.insert(id.clone(), kept);
                     self.keys.insert(id.clone(), keys);
@@ -2188,38 +2245,12 @@ fn read_sheet(
     (sheet, fragile, keys, kept)
 }
 
-/// Whether `p` holds file content a room leaves out: all of it but the chart sheets it can hold and the
-/// `fileVersion` element, which the room keeps, and the original parts of embedded charts, which
-/// [`chart_details_left_out`] judges.
-fn kept_for_the_file(p: Option<&Arc<Preserved>>) -> bool {
-    p.is_some_and(|p| {
-        let mut rest = p.without_native_chart_sheets();
-        rest.elements.retain(|e| e.slot != "fileVersion");
-        rest.charts.clear();
-        !rest.is_empty()
-    })
-}
+/// Said when a file's parts can't go to the room or can't be read from it.
+const FILE_PARTS_LEFT_OUT: &str = "parts of the file GridCraft doesn't edit, which a file saved from the room won't have";
 
-/// Whether an embedded chart's original parts hold more than GridCraft writes for the chart: the
-/// room holds the chart as GridCraft read it, and an export writes it from that.
-fn chart_details_left_out(wb: &Workbook) -> bool {
-    wb.sheets
-        .iter()
-        .enumerate()
-        .any(|(si, sheet)| sheet.preserved.as_ref().is_some_and(|p| p.charts.iter().any(|kept| !gridcraft_xlsx::chart_is_own_write(wb, si, kept))))
-}
-
+/// What `wb` holds that a room never does, as far as people are told.
 fn left_out(wb: &Workbook) -> Vec<String> {
     let mut out = Vec::new();
-    if kept_for_the_file(wb.preserved.as_ref()) || wb.sheets.iter().any(|s| kept_for_the_file(s.preserved.as_ref())) {
-        out.push("parts of the file GridCraft doesn't edit, kept only for saving it again".to_string());
-    }
-    if chart_details_left_out(wb) {
-        out.push("chart details GridCraft doesn't hold, such as fonts, point colours and axis bounds".to_string());
-    }
-    if wb.preserved_table_styles.is_some() {
-        out.push("the file's own table style definitions".to_string());
-    }
     if !wb.macros_unread.is_empty() {
         out.push("macros from a newer GridCraft".to_string());
     }

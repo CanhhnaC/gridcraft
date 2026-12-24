@@ -2,8 +2,8 @@
 //!
 //! [`import`] opens a workbook file as `file.open` does and writes it into an empty room exactly
 //! as a person's seed does (`Session::collab_seed`). The room's `meta.schema` is [`SCHEMA`]. What
-//! the room leaves out is returned beside the snapshot: parts kept only for the file, and what the
-//! reader could not read. The room records the parts too, and everyone who joins it is told.
+//! the reader could not read and what a room can't hold is returned beside the snapshot. The room
+//! records the latter too, and everyone who joins it is told.
 //!
 //! Before a snapshot is returned, it is read back into a workbook and compared with the one that
 //! was written (the schema gate). A workbook the room would hold differently is refused.
@@ -20,12 +20,13 @@
 //! The caller should still run each call in a process of its own with a memory limit, as
 //! collab-server does: a deadline can only abandon a call that does not return, not stop it.
 //!
-//! Pictures are content hashes in a room; their bytes live in the server's media store.
+//! Pictures are content hashes in a room, and so are the parts of the file GridCraft doesn't edit;
+//! their bytes live in the server's media store.
 //! - [`import`] hands back the bytes it took out of the file, by hash, for the server to store
 //!   before the room opens.
 //! - [`media_refs`] lists the hashes a snapshot refers to.
-//! - [`export`] needs the bytes of every one of them. A missing one is an error, never a picture
-//!   left out.
+//! - [`export`] needs the bytes of every one of them. A missing one is an error, never content
+//!   left out, and so are file parts that don't read.
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -62,6 +63,8 @@ pub enum Error {
     /// The room would hold the workbook otherwise than the file does: where they first differ.
     Gate(String),
     MissingMedia(Vec<String>),
+    /// The room names parts of its file GridCraft doesn't edit, and their bytes don't read as such.
+    FileParts,
     Write(String),
     Panic,
 }
@@ -75,7 +78,8 @@ impl std::fmt::Display for Error {
             Error::Timeout(d) => write!(f, "gave up after {d:?}"),
             Error::Room(e) => write!(f, "{e}"),
             Error::Gate(d) => write!(f, "a room would not hold this workbook as the file does ({d})"),
-            Error::MissingMedia(h) => write!(f, "the store lacks {} picture(s) the room refers to: {}", h.len(), h.join(", ")),
+            Error::MissingMedia(h) => write!(f, "the store lacks {} file(s) the room refers to: {}", h.len(), h.join(", ")),
+            Error::FileParts => write!(f, "the parts of the file GridCraft doesn't edit can't be read from the store"),
             Error::Write(e) => write!(f, "could not write the file: {e}"),
             Error::Panic => write!(f, "internal error"),
         }
@@ -87,9 +91,9 @@ impl std::error::Error for Error {}
 pub struct Imported {
     pub snapshot: Vec<u8>,
     pub schema: u32,
-    /// The bytes of every picture the room refers to, by SHA-256.
+    /// The bytes of everything the room refers to by hash, by SHA-256.
     pub media: Vec<(String, Arc<Vec<u8>>)>,
-    /// What the room leaves out: what the reader could not read, and parts kept only for the file.
+    /// What the room leaves out: what the reader could not read, and what the room can't hold.
     pub left_out: Vec<String>,
 }
 
@@ -166,7 +170,7 @@ fn join(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<(Session, L
     Ok((s, link))
 }
 
-/// The hashes of the pictures a snapshot refers to.
+/// The hashes of the bytes a snapshot refers to.
 pub fn media_refs(snapshot: &[u8]) -> Result<Vec<String>, Error> {
     let (_, link) = join(snapshot, &[])?;
     let mut refs = link.missing_media();
@@ -174,7 +178,7 @@ pub fn media_refs(snapshot: &[u8]) -> Result<Vec<String>, Error> {
     Ok(refs)
 }
 
-/// Reads a room's snapshot into a workbook, given the bytes of the pictures it refers to.
+/// Reads a room's snapshot into a workbook, given the bytes it refers to.
 pub fn open(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<Workbook, Error> {
     let (s, link) = join(snapshot, media)?;
     let mut missing = link.missing_media();
@@ -182,8 +186,11 @@ pub fn open(snapshot: &[u8], media: &[(String, Arc<Vec<u8>>)]) -> Result<Workboo
         missing.sort();
         return Err(Error::MissingMedia(missing));
     }
-    let wb = s.doc().map_err(|e| Error::Room(e.to_string()))?.wb.clone();
-    Ok(Arc::unwrap_or_clone(wb))
+    let doc = s.doc().map_err(|e| Error::Room(e.to_string()))?;
+    if s.collab_file_parts_unreadable(doc.uid) {
+        return Err(Error::FileParts);
+    }
+    Ok(Arc::unwrap_or_clone(doc.wb.clone()))
 }
 
 /// Writes a room's snapshot as an `.xlsx` (`.xlsm` with a VBA project). Every hash the room

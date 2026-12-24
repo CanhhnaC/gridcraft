@@ -159,6 +159,21 @@ fn file_version_xml(v: &xml::El) -> String {
 pub fn is_kept_file_version(text: &str) -> bool {
     xml::parse(text.as_bytes()).is_ok_and(|v| v.name == "fileVersion" && file_version_xml(&v) == text)
 }
+
+/// Whether `element` is safe to write back. Sheet printer settings are kept as the id of their
+/// relationship, which is only looked up; every other slot goes into its owner's XML.
+pub fn is_kept_element(element: &PreservedXml) -> bool {
+    element.slot == "pageSetup" || is_whole_element(&element.xml)
+}
+
+/// Whether `text` is one well-formed XML element, and so safe to write among a part's elements.
+/// It may use namespace prefixes it doesn't declare: the part it was in can have declared them.
+pub fn is_whole_element(text: &str) -> bool {
+    let limits = craft_xml::Limits { max_input: MAX_FRAGMENT, max_depth: MAX_FRAGMENT_DEPTH, max_elements: xml::MAX_XML_NODES, ..Default::default() };
+    let starts_with_a_tag = text.strip_prefix('<').is_some_and(|rest| !rest.starts_with(['?', '!']));
+    starts_with_a_tag && craft_xml::Options::local().strict().with_limits(limits).parse(text.as_bytes()).is_ok()
+}
+
 /// Kept sheet elements, in schema order (all after `<legacyDrawing>`, before `<tableParts>`).
 const SHEET_SLOTS: &[&str] = &["legacyDrawingHF", "picture", "oleObjects", "controls"];
 /// Rewritten kinds a kept PivotTable (source in another workbook) reaches: the table, from the
