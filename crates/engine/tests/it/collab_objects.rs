@@ -1025,3 +1025,53 @@ fn every_kind_of_object_reaches_a_session_that_joins_later() {
     let objects = p[1].link.doc().get_map(&*format!("objects:{}", p[1].s.collab_presence(p[1].doc).map(|x| x.sheet).unwrap_or_default()));
     assert!(objects.len() >= 4, "charts, shapes, tables and validations are blocks of their own");
 }
+
+fn hidden_rows(p: &Peer) -> Vec<u32> {
+    p.wb().sheet(0).expect("a sheet").rows.iter().filter(|(_, r)| r.hidden).map(|(i, _)| *i).collect()
+}
+
+#[test]
+fn a_sort_that_reapplies_a_filter_shows_everyone_the_same_rows_and_undo_puts_them_back() {
+    let mut p = room(2);
+    p[0].run("range.setValues", json!({"range": "A1", "values": [["n"], [5], [3], [9], [1]]})).unwrap();
+    p[0].run("selection.set", json!({"range": "A1:A5"})).unwrap();
+    p[0].run("data.filterBy", json!({"column": "A", "values": ["5", "9"]})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    for q in &p {
+        assert_eq!(hidden_rows(q), vec![2, 4]);
+    }
+    p[0].run("data.sortAscending", json!({"range": "A1:A5", "header": true})).unwrap();
+    p[1].run("cell.set", json!({"cell": "C9", "input": "mine"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    for q in &p {
+        assert_eq!(hidden_rows(q), vec![1, 2], "1 and 3 sorted to the top and stay filtered out");
+        assert_eq!(q.value(0, "C9"), gridcraft_engine::core::Value::from("mine"));
+    }
+    p[0].run("edit.undo", json!({})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    for q in &p {
+        assert_eq!(hidden_rows(q), vec![2, 4]);
+        assert_eq!(q.value(0, "C9"), gridcraft_engine::core::Value::from("mine"), "undo leaves what someone else typed");
+    }
+}
+
+#[test]
+fn a_plain_paste_takes_the_notes_under_it_away_for_everyone_and_undo_brings_them_back() {
+    let mut p = room(2);
+    let noted = |q: &Peer| q.wb().sheet(0).expect("a sheet").comments.contains_key(&CellRef::parse("C3").expect("a cell"));
+    p[1].run("review.newComment", json!({"cell": "C3", "text": "theirs", "author": "Bo"})).unwrap();
+    p[0].run("cell.set", json!({"cell": "A1", "input": "1"})).unwrap();
+    exchange(&mut p);
+    p[0].run("edit.copy", json!({"range": "A1"})).unwrap();
+    p[0].run("edit.paste", json!({"at": "C3"})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert!(!noted(&p[0]) && !noted(&p[1]));
+    p[0].run("edit.undo", json!({})).unwrap();
+    exchange(&mut p);
+    same(&p);
+    assert!(noted(&p[0]) && noted(&p[1]));
+}
