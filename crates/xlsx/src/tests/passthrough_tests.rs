@@ -2552,3 +2552,30 @@ fn nonstandard_custom_properties_remain_xlsx_only() {
         assert!(craft_gridcraft_format::write(&wb).is_err());
     }
 }
+
+#[test]
+fn an_element_is_whole_or_refused() {
+    for whole in ["<a/>", "<x:a r:id=\"1\"><b>text &amp; more</b></x:a>"] {
+        assert!(crate::is_whole_element(whole), "{whole}");
+    }
+    for other in
+        ["", "text", "<a>", "<a></b>", "<a/></workbook>", "<a/><b/>", "<a/>text", "<?xml version=\"1.0\"?><a/>", "<!DOCTYPE a><a/>", "<a b=1/>"]
+    {
+        assert!(!crate::is_whole_element(other), "{other}");
+    }
+}
+
+#[test]
+fn what_a_read_keeps_is_sound() {
+    for package in [rich_package(), embedded_chart_package(&formatted_chart_xml(), CHART_RELS)] {
+        let (wb, _) = read_xlsx(&package).unwrap();
+        let kept: Vec<_> = wb.preserved.iter().chain(wb.sheets.iter().filter_map(|sheet| sheet.preserved.as_ref())).collect();
+        assert!(!kept.is_empty());
+        for p in kept {
+            assert!(p.is_sound(), "{:?}", p.parts.iter().chain(&p.vml).map(|part| (&part.name, &part.rels)).collect::<Vec<_>>());
+            for element in &p.elements {
+                assert!(crate::is_kept_element(element), "{}: {}", element.slot, element.xml);
+            }
+        }
+    }
+}

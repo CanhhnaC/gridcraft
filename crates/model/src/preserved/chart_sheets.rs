@@ -10,7 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{
     MAX_PRESERVED_BYTES, MAX_PRESERVED_CHAIN as MAX_CHAIN, MAX_PRESERVED_PART_BYTES, MAX_PRESERVED_PARTS, MAX_PRESERVED_RELS as MAX_RELS, Preserved,
-    PreservedPart, PreservedRel, PreservedSheet,
+    PreservedPart, PreservedRel, PreservedSheet, part_data,
 };
 
 const TRANSITIONAL_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
@@ -32,24 +32,10 @@ struct ChartSheets {
 struct Part {
     name: String,
     content_type: String,
-    #[serde(serialize_with = "data_write", deserialize_with = "data_read")]
+    #[serde(serialize_with = "part_data::write", deserialize_with = "part_data::read")]
     data: Arc<[u8]>,
     #[serde(deserialize_with = "bounded::<_, _, MAX_RELS>")]
     rels: Vec<PreservedRel>,
-}
-
-fn data_write<S: Serializer>(data: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
-    crate::b64::serialize(data, serializer)
-}
-
-fn data_read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
-    let text = String::deserialize(deserializer)?;
-    if text.len() > MAX_PRESERVED_PART_BYTES.div_ceil(3) * 4 {
-        return Err(D::Error::custom("chart-sheet part exceeds its byte limit"));
-    }
-    crate::b64::decode_limited(&text, MAX_PRESERVED_PART_BYTES)
-        .map(Arc::from)
-        .ok_or_else(|| D::Error::custom("invalid or oversized chart-sheet bytes"))
 }
 
 fn bounded<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(deserializer: D) -> Result<Vec<T>, D::Error> {
@@ -115,7 +101,7 @@ fn parts_with_limits<'de, D: Deserializer<'de>>(deserializer: D, count_limit: us
 
 /// Native chart parts use package-relative names without aliases. Relationship parts are
 /// emitted separately from their validated owners.
-fn key(name: &str) -> Option<String> {
+pub(super) fn key(name: &str) -> Option<String> {
     let safe = !name.is_empty()
         && !name.chars().any(|c| c.is_control() || matches!(c, '\\' | ':' | '?' | '#' | '%'))
         && name.split('/').all(|s| !s.is_empty() && s != "." && s != ".." && !s.eq_ignore_ascii_case("_rels"))
@@ -124,7 +110,7 @@ fn key(name: &str) -> Option<String> {
     safe.then(|| name.to_ascii_lowercase())
 }
 
-fn rels_valid(rels: &[PreservedRel]) -> bool {
+pub(super) fn rels_valid(rels: &[PreservedRel]) -> bool {
     let mut ids = HashSet::new();
     rels.len() <= MAX_RELS
         && rels.iter().all(|r| {

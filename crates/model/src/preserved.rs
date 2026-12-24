@@ -4,7 +4,8 @@
 //!
 //! The data is opaque to everything except the file-format crate: the model only holds it, so a
 //! sheet's kept content disappears with the sheet. Only workbook chart-sheet graphs are also
-//! retained in native JSON; other unmodelled content remains XLSX-only.
+//! retained in native JSON; other unmodelled content remains XLSX-only. The types here serialize
+//! whole for a co-editing room, which carries that content beside its document.
 
 use std::sync::Arc;
 
@@ -73,6 +74,28 @@ pub const REWRITTEN_RELATIONSHIPS: &[&str] = &[
 /// Rewritten kinds allowed inside an opaque chart-sheet graph.
 pub const CHART_SHEET_RELATIONSHIPS: &[&str] = &["chartsheet", "drawing", "chart", "chartex", "chartstyle", "chartcolorstyle", "chartusershapes"];
 
+/// A part's bytes as base64, refused above [`MAX_PRESERVED_PART_BYTES`].
+pub(crate) mod part_data {
+    use std::sync::Arc;
+
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::MAX_PRESERVED_PART_BYTES;
+
+    pub fn write<S: Serializer>(data: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+        crate::b64::serialize(data, serializer)
+    }
+
+    pub fn read<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.len() > MAX_PRESERVED_PART_BYTES.div_ceil(3) * 4 {
+            return Err(D::Error::custom("kept part exceeds its byte limit"));
+        }
+        crate::b64::decode_limited(&text, MAX_PRESERVED_PART_BYTES).map(Arc::from).ok_or_else(|| D::Error::custom("invalid or oversized part bytes"))
+    }
+}
+
 /// A relationship from an owning part (the package root, the workbook or a sheet, or a kept part)
 /// to a kept part or to an external target.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,11 +111,13 @@ pub struct PreservedRel {
 }
 
 /// A kept package part.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PreservedPart {
     /// Part name in the source file (no leading `/`).
     pub name: String,
     pub content_type: String,
+    #[serde(serialize_with = "part_data::write", deserialize_with = "part_data::read")]
     pub data: Arc<[u8]>,
     /// The part's own relationships, ids unchanged (the part's bytes refer to them).
     pub rels: Vec<PreservedRel>,
@@ -107,7 +132,8 @@ pub struct PreservedPart {
 
 /// A raw XML element of an owning part that refers to kept parts, re-emitted on save with its
 /// relationship ids rewritten, or that Excel needs back unchanged (the workbook's `fileVersion`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PreservedXml {
     /// Which slot of the owner it belongs in (`externalReferences`, `fileVersion`, `ext`,
     /// `oleObjects`, `controls`).
@@ -145,7 +171,7 @@ pub struct PreservedSheet {
 /// what the model doesn't hold (fonts, point colours, axis bounds, line dashes…) survives a save.
 /// It is written in place of GridCraft's own chart part only while the model's chart still equals
 /// [`Self::chart`], apart from its id and position.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreservedChart {
     /// The id of the model chart read from it.
     pub id: u32,
@@ -158,7 +184,8 @@ pub struct PreservedChart {
 }
 
 /// The XLSX custom table styles and the original formatting they refer to.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PreservedTableStyles {
     pub default_table: Option<String>,
     pub default_pivot: Option<String>,
@@ -171,7 +198,7 @@ pub struct PreservedTableStyles {
     pub indexed_colors: Vec<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreservedTableStyle {
     pub name: String,
     pub table: Option<bool>,
@@ -179,7 +206,7 @@ pub struct PreservedTableStyle {
     pub elements: Vec<PreservedTableStyleElement>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreservedTableStyleElement {
     pub kind: String,
     pub size: Option<u32>,
@@ -189,7 +216,8 @@ pub struct PreservedTableStyleElement {
 
 /// Unmodelled content kept for one owner (the workbook, which also holds package-root content,
 /// or one sheet).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Preserved {
     /// Relationships of the package root (`_rels/.rels`) to kept parts (workbook owner only).
     pub package_rels: Vec<PreservedRel>,
@@ -208,6 +236,7 @@ pub struct Preserved {
     pub charts: Vec<PreservedChart>,
     /// A native JSON file held chart sheets that could not be read, so none were kept. Set only
     /// by the JSON reader, for the open to report; never written.
+    #[serde(skip)]
     pub chart_sheets_unreadable: bool,
 }
 
@@ -228,6 +257,18 @@ impl Preserved {
             .chain(self.vml.iter())
             .chain(self.charts.iter().flat_map(|c| c.parts.iter()))
             .fold(0usize, |n, p| n.saturating_add(p.data.len()))
+    }
+    /// Whether it can go into a package as it is: every part has a safe name, no two of `parts` the
+    /// same one, no owner has a relationship id twice, and the limits a read keeps to hold.
+    pub fn is_sound(&self) -> bool {
+        let charts = || self.charts.iter().flat_map(|c| &c.parts);
+        let sound = |part: &PreservedPart| chart_sheets::key(&part.name).is_some() && chart_sheets::rels_valid(&part.rels);
+        let mut names = std::collections::HashSet::new();
+        self.parts.len().saturating_add(charts().count()) <= MAX_PRESERVED_PARTS
+            && self.byte_len() <= MAX_PRESERVED_BYTES
+            && [&self.package_rels, &self.rels].into_iter().all(|rels| chart_sheets::rels_valid(rels))
+            && self.parts.iter().chain(&self.vml).chain(charts()).all(sound)
+            && self.parts.iter().all(|part| names.insert(part.name.to_ascii_lowercase()))
     }
 }
 

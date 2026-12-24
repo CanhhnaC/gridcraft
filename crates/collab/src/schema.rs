@@ -6,7 +6,7 @@
 //!
 //! | Root | Kind | Holds |
 //! | --- | --- | --- |
-//! | `meta` | map | `schema` (this number), `normal`, the Normal style as JSON, and `left_out`, what the workbook the room was seeded from held that the room doesn't, one line each |
+//! | `meta` | map | `schema` (this number), `normal`, the Normal style as JSON, `left_out`, what the workbook the room was seeded from held that the room doesn't, one line each, and `file_parts`, the sha256 of the parts of its file GridCraft doesn't edit (`crate::file_parts`) |
 //! | `workbook` | map | each serialized [`Workbook`](gridcraft_model::Workbook) field except the sheets, the styles and view state, as JSON text |
 //! | `styles` | map | style key → the style as JSON; a key is a hash of that JSON, so styles are named by content |
 //! | `sheets` | movable list | sheet ids, in tab order |
@@ -22,8 +22,8 @@
 //! | `undone` | map | the ledger of undone writes ([`crate::undo`]): `<step id>\u{1}<root>\u{1}<key>` → the text the entry held before the step |
 //! | `names` | map | `<scope sheet id>/<name in lower case>` → a defined name and its place in the list, its scope by sheet id |
 //!
-//! A picture's bytes are not in the document: its `data` holds the sha256 of its bytes, which the
-//! room's media store keeps ([`crate::media`]).
+//! A picture's bytes and the file's parts are not in the document: it holds their sha256, and the
+//! room's media store keeps the bytes ([`crate::media`]).
 //!
 //! A commit that sorted or moved cells by position on some sheets carries the message
 //! [`MOVES_MESSAGE`] followed by their ids, comma-separated ([`crate::conflict`]).
@@ -44,6 +44,7 @@ pub(crate) const META: &str = "meta";
 pub(crate) const SCHEMA_KEY: &str = "schema";
 pub(crate) const NORMAL_KEY: &str = "normal";
 pub(crate) const LEFT_OUT_KEY: &str = "left_out";
+pub(crate) const FILE_PARTS_KEY: &str = "file_parts";
 pub(crate) const WORKBOOK: &str = "workbook";
 pub(crate) const STYLES: &str = "styles";
 pub(crate) const SHEETS: &str = "sheets";

@@ -44,6 +44,8 @@ pub const CELLS_MOVED: &str =
     "Someone sorted or moved cells on a sheet you were editing at the same time. Check that your edits are where you expect them.";
 pub const EDIT_GONE_WITH_LINE: &str =
     "Someone deleted or moved a row or column while you were editing a cell in it, and your edit went with it. Enter it again if it is still needed.";
+pub const FILE_PARTS_UNREADABLE: &str =
+    "The parts of this workbook's file that GridCraft doesn't edit couldn't be read. A file saved from here won't have them.";
 
 pub fn notice_text(n: Notice) -> &'static str {
     match n {
@@ -53,6 +55,7 @@ pub fn notice_text(n: Notice) -> &'static str {
         Notice::RangesMayBeOff => RANGES_MAY_BE_OFF,
         Notice::CellsMoved => CELLS_MOVED,
         Notice::EditGoneWithLine => EDIT_GONE_WITH_LINE,
+        Notice::FilePartsUnreadable => FILE_PARTS_UNREADABLE,
     }
 }
 
@@ -149,6 +152,12 @@ impl Session {
     /// Why co-editing of `doc` stopped, when it has.
     pub fn collab_stopped(&self, doc: u64) -> Option<&str> {
         self.coedit(doc).and_then(|c| c.stopped.as_deref())
+    }
+
+    /// Whether the room of `doc` names parts of its file that can't be used: a file saved from it
+    /// lacks them.
+    pub fn collab_file_parts_unreadable(&self, doc: u64) -> bool {
+        self.coedit(doc).is_some_and(|c| c.replica.file_parts_unreadable())
     }
 
     pub fn collab_set_read_only(&mut self, doc: u64, read_only: bool) {

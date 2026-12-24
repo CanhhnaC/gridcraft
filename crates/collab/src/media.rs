@@ -1,7 +1,8 @@
-//! Pictures' bytes, which the room keeps apart from its document, in the server's media store
-//! by sha256: the document holds each picture's hash. A replica hands its host the bytes it wrote
-//! a hash for ([`crate::Link::take_media`]), and asks it for the bytes of hashes it read
-//! ([`crate::Link::missing_media`], [`crate::Link::put_media`]).
+//! Bytes the room keeps apart from its document, in the server's media store by sha256: its
+//! pictures' and one blob of its file's parts ([`crate::file_parts`]). The document holds their
+//! hashes. A replica hands its host the bytes it wrote a hash for ([`crate::Link::take_media`]),
+//! and asks it for the bytes of hashes it read ([`crate::Link::missing_media`],
+//! [`crate::Link::put_media`]).
 //!
 //! The document's form of a picture's `data` is [`MARK`] then the hash in hex.
 
@@ -22,6 +23,9 @@ pub(crate) struct Media {
     outbox: Vec<String>,
     missing: HashMap<String, BTreeSet<(String, &'static str)>>,
     arrived: BTreeSet<(String, &'static str)>,
+    /// The missing blob, which belongs to no sheet.
+    missing_blob: Option<String>,
+    blob_arrived: bool,
     images: Hashes<Vec<u8>>,
     cell_pictures: Hashes<CellPicture>,
 }
@@ -30,8 +34,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+pub(crate) fn is_hash(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 fn named(text: &str) -> Option<&str> {
-    text.strip_prefix(MARK).filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    text.strip_prefix(MARK).filter(|h| is_hash(h))
 }
 
 /// The hash that stands in for a picture's bytes in a sheet read from the document.
@@ -157,6 +165,20 @@ impl Media {
         Some(sheet)
     }
 
+    /// Makes `bytes` the room's and returns the hash the document names them by.
+    pub fn keep_blob(&mut self, bytes: Vec<u8>) -> String {
+        let hash = sha256_hex(&bytes);
+        self.keep(&hash, || Arc::new(bytes));
+        hash
+    }
+
+    /// The bytes of the blob the document names, or `None` while they are missing.
+    pub fn blob(&mut self, hash: &str) -> Option<Arc<Vec<u8>>> {
+        let bytes = self.bytes.get(hash).cloned();
+        self.missing_blob = bytes.is_none().then(|| hash.to_string());
+        bytes
+    }
+
     fn keep(&mut self, hash: &str, bytes: impl FnOnce() -> Arc<Vec<u8>>) {
         if !self.bytes.contains_key(hash) {
             self.outbox.push(hash.to_string());
@@ -179,6 +201,7 @@ impl Media {
         if let Some(at) = self.missing.remove(hash) {
             self.arrived.extend(at);
         }
+        self.blob_arrived |= self.missing_blob.take_if(|missing| missing == hash).is_some();
         self.bytes.insert(hash.to_string(), bytes);
     }
 
@@ -188,17 +211,22 @@ impl Media {
     }
 
     pub fn missing(&self) -> Vec<String> {
-        let mut hashes: Vec<String> = self.missing.keys().cloned().collect();
+        let mut hashes: Vec<String> = self.missing.keys().chain(&self.missing_blob).cloned().collect();
         hashes.sort_unstable();
+        hashes.dedup();
         hashes
     }
 
     pub fn has_arrived(&self) -> bool {
-        !self.arrived.is_empty()
+        self.blob_arrived || !self.arrived.is_empty()
     }
 
-    pub fn take_arrived(&mut self) -> BTreeSet<(String, &'static str)> {
-        std::mem::take(&mut self.arrived)
+    /// The pictures whose bytes arrived, by sheet and field, none when only the blob's did;
+    /// `None` when no bytes did.
+    pub fn take_arrived(&mut self) -> Option<BTreeSet<(String, &'static str)>> {
+        let blob = std::mem::take(&mut self.blob_arrived);
+        let pictures = std::mem::take(&mut self.arrived);
+        (blob || !pictures.is_empty()).then_some(pictures)
     }
 }
 
@@ -226,7 +254,8 @@ mod tests {
         assert!(reader.take_outbox().is_empty(), "and has no bytes to hand out");
         assert!(!reader.put(&hash, vec![9]), "bytes that aren't the hash's are refused");
         assert!(reader.put(&hash, png.clone()));
-        assert_eq!(reader.take_arrived(), BTreeSet::from([("s1".to_string(), "images")]));
+        assert_eq!(reader.take_arrived(), Some(BTreeSet::from([("s1".to_string(), "images")])));
+        assert_eq!(reader.take_arrived(), None);
         assert_eq!(reader.readable(("s1", "images"), doc), waiting);
         assert!(reader.missing().is_empty());
     }

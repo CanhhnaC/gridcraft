@@ -33,6 +33,8 @@ pub enum Notice {
     /// Someone deleted or moved a row or column while this person typed a value or formula in it. A
     /// move makes a new line from what the mover saw, so the typing is on neither line.
     EditGoneWithLine,
+    /// The parts of the room's file that GridCraft doesn't edit arrived and can't be used.
+    FilePartsUnreadable,
 }
 
 const RECENT: usize = 16;
