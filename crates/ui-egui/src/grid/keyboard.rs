@@ -51,11 +51,18 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
     // Alt shortcuts type their character too on Windows and Linux (Alt+= sends Text("=")): once
     // a shortcut ran, that text must not start an edit over what it just did.
     let mut shortcut_ran = false;
-    for ev in events {
+    let mut events = events.into_iter();
+    loop {
+        if app.editor.is_some() || app.message.is_some() {
+            // The character of the shortcut that opened the editor is not typed into it.
+            app.end_keys_of_frame(ctx, events.skip_while(|ev| shortcut_ran && matches!(ev, egui::Event::Text(_))));
+            return;
+        }
+        let Some(ev) = events.next() else { return };
         // IME events are handled outside the match to keep this loop's complexity down. Any
         // non-commit IME event (preedit, delete-surrounding) falls through to `_ => {}` below.
         if handle_ime_commit(app, &ev, shortcut_pressed, shortcut_ran) {
-            return;
+            continue;
         }
         match ev {
             egui::Event::Copy => {
@@ -79,7 +86,6 @@ pub(super) fn keyboard(app: &mut SheetApp, ctx: &egui::Context, resp: &egui::Res
             egui::Event::Text(text) if text == " " && is_checkbox(sh, app) => {}
             egui::Event::Text(text) if text.chars().all(|c| !c.is_control()) && !text.is_empty() => {
                 seed_editor(app, text);
-                return;
             }
             egui::Event::Key { key, physical_key, pressed: true, modifiers: m, .. } => {
                 use egui::Key;
@@ -183,7 +189,7 @@ fn seed_editor(app: &mut SheetApp, text: String) {
 /// Only `ImeEvent::Commit` is finished text; a preedit is the input method's in-progress
 /// spelling and must not seed the editor. `Event::Ime` and `Event::Text` are mutually
 /// exclusive for one keystroke, so accepting a commit cannot double-insert a character.
-/// Returns whether the caller should stop handling this frame's events.
+/// Returns whether `ev` was handled.
 fn handle_ime_commit(app: &mut SheetApp, ev: &egui::Event, shortcut_pressed: bool, shortcut_ran: bool) -> bool {
     let egui::Event::Ime(egui::ImeEvent::Commit(text)) = ev else { return false };
     if shortcut_pressed || shortcut_ran || text.is_empty() {

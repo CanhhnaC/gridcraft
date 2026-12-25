@@ -387,7 +387,7 @@ fn classify(ev: &egui::Event) -> Class<'_> {
 /// Whether an event is part of the keyboard stream, whose order the editor keeps. Pointer,
 /// touch, scroll and window events are not: egui folds them into its input state when the
 /// pass begins, so they act in the pass they arrive in whatever their place among the keys.
-fn is_keyboard(ev: &egui::Event) -> bool {
+pub(crate) fn is_keyboard(ev: &egui::Event) -> bool {
     use egui::Event;
     matches!(ev, Event::Key { .. } | Event::Text(_) | Event::Paste(_) | Event::Copy | Event::Cut | Event::Ime(_))
 }
