@@ -23,6 +23,8 @@ mod keys;
 mod prefs;
 mod print;
 mod quit;
+mod type_ahead;
+pub(crate) use type_ahead::TypeAhead;
 mod view;
 
 impl SheetApp {
@@ -49,6 +51,7 @@ impl SheetApp {
             ctrl_wheel: false,
             synthetic_pending: false,
             synthetic_injected_at_pass: None,
+            type_ahead: None,
             links_from_synthetic: false,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -229,6 +232,7 @@ impl SheetApp {
         // This window's key tip request that waited for this frame (its tab or ribbon was just
         // shown); any other window's request was dropped before it.
         self.ui.keytip_invoke = self.ui.keytip_invoke_next.take();
+        self.take_type_ahead(&ctx);
         text_box::before_ui(self, &ctx);
         // Another window came forward without going through a command (which settles drafts
         // first): the draft goes into its own window instead of floating over this one. If its
