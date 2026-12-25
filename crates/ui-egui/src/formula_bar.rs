@@ -848,15 +848,17 @@ fn editor_shortcuts(
 /// whether `=PY` then Tab starts Python mode.
 fn editor_confirm_keys(ui: &mut egui::Ui, ed: &mut crate::editor::EditState) -> (Option<EditorAction>, bool, bool) {
     let (enter, tab, esc, alt_enter, cmd_enter, ctrl_shift_enter, shift) = ui.input_mut(|i| {
-        let m = i.modifiers;
         let alt_enter = i.consume_key(egui::Modifiers::ALT, Key::Enter) || i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, Key::Enter);
         let ctrl_shift_enter = i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, Key::Enter);
         let cmd_enter = i.consume_key(egui::Modifiers::COMMAND, Key::Enter);
-        let enter = i.consume_key(egui::Modifiers::NONE, Key::Enter) || i.consume_key(egui::Modifiers::SHIFT, Key::Enter);
-        let tab = i.consume_key(egui::Modifiers::NONE, Key::Tab) || i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+        // Shift comes with the key: `i.modifiers` may already belong to what was typed after it.
+        let shift_enter = i.consume_key(egui::Modifiers::SHIFT, Key::Enter);
+        let shift_tab = i.consume_key(egui::Modifiers::SHIFT, Key::Tab);
+        let enter = i.consume_key(egui::Modifiers::NONE, Key::Enter) || shift_enter;
+        let tab = i.consume_key(egui::Modifiers::NONE, Key::Tab) || shift_tab;
         let esc = i.consume_key(egui::Modifiers::NONE, Key::Escape);
         dismiss_completion(i, &mut ed.completion);
-        (enter, tab, esc, alt_enter, cmd_enter, ctrl_shift_enter, m.shift)
+        (enter, tab, esc, alt_enter, cmd_enter, ctrl_shift_enter, shift_enter || shift_tab)
     });
     if alt_enter {
         let b = ed.text.char_indices().nth(ed.caret).map(|(i, _)| i).unwrap_or(ed.text.len());

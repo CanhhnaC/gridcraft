@@ -8,7 +8,11 @@ use crate::common::Harness;
 use crate::support::blank_harness;
 
 fn key(key: Key) -> [Event; 2] {
-    [true, false].map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE })
+    key_with(Modifiers::NONE, key)
+}
+
+fn key_with(modifiers: Modifiers, key: Key) -> [Event; 2] {
+    [true, false].map(|pressed| Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers })
 }
 
 /// The events of `text` as a keyboard sends them, with `⏎`, `⇥`, `⎋`, `⌫` and `②` for
@@ -118,4 +122,42 @@ fn keys_after_an_entry_that_validation_refuses_are_dropped() {
     type_in_one_frame(&mut h, "50⏎7⏎");
     assert!(h.state().message.is_some(), "the alert stays for the person to read");
     assert_eq!(h.state().editor.as_ref().map(|ed| ed.text.as_str()), Some("50"));
+}
+
+#[test]
+fn shift_for_the_next_word_does_not_turn_a_waiting_enter_or_tab_around() {
+    for (end, next) in [("⏎", "B3"), ("⇥", "C2")] {
+        let mut h = blank_harness(4);
+        for cell in ["B1", "A2"] {
+            h.state_mut().session.execute("cell.set", serde_json::json!({"cell": cell, "value": "keep"})).unwrap();
+        }
+        h.state_mut().session.execute("selection.set", serde_json::json!({"cell": "B2"})).unwrap();
+        h.step();
+        h.input_mut().events.extend(typed(&format!("5{end}")));
+        h.step();
+        h.input_mut().events.extend([Event::ModifiersChanged(Modifiers::SHIFT), Event::Text("A".into())]);
+        h.step();
+        h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
+        type_in_one_frame(&mut h, "⏎");
+        assert_eq!(value(&h, "B2"), Value::Number(5.0));
+        assert_eq!(value(&h, next), Value::Text("A".into()));
+        assert_eq!([value(&h, "B1"), value(&h, "A2")], ["keep", "keep"].map(|text| Value::Text(text.into())));
+    }
+}
+
+#[test]
+fn shift_enter_and_shift_tab_go_back_when_shift_is_let_go_within_the_frame() {
+    for (end, next) in [(Key::Enter, "B1"), (Key::Tab, "A2")] {
+        let mut h = blank_harness(4);
+        h.state_mut().session.execute("selection.set", serde_json::json!({"cell": "B2"})).unwrap();
+        h.step();
+        h.input_mut().events.extend(typed("5"));
+        h.input_mut().events.push(Event::ModifiersChanged(Modifiers::SHIFT));
+        h.input_mut().events.extend(key_with(Modifiers::SHIFT, end));
+        h.input_mut().events.push(Event::ModifiersChanged(Modifiers::NONE));
+        h.run_steps(12);
+        type_in_one_frame(&mut h, "x⏎");
+        assert_eq!(value(&h, "B2"), Value::Number(5.0));
+        assert_eq!(value(&h, next), Value::Text("x".into()));
+    }
 }
